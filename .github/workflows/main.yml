@@ -17,18 +17,23 @@ jobs:
 
     steps:
       - name: Start six-hour RDP countdown
+        id: countdown
         shell: pwsh
         run: |
+          Write-Host '[START] Six-hour countdown'
           $started = Get-Date
           $deadline = $started.AddHours(6)
           "RDP_DEADLINE=$($deadline.ToString('o'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "RDP timer started: $($started.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
           Write-Host "Scheduled workflow stop: $($deadline.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+          Write-Host '[SUCCESS] Countdown initialized'
 
       - name: Configure RDP and firewall
+        id: rdp_config
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Configure RDP and firewall'
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'SecurityLayer' -Value 1 -Force
@@ -39,11 +44,14 @@ jobs:
           New-NetFirewallRule -DisplayName 'RDP-Tailscale-Only' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
           Set-Service -Name TermService -StartupType Automatic
           Start-Service -Name TermService
+          Write-Host '[SUCCESS] RDP service and Tailscale-only firewall configured'
 
       - name: Create RDP user AF
+        id: create_user
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Create RDP user AF'
           $username = 'AF'
           $password = $env:RDP_PASSWORD
           if ([string]::IsNullOrWhiteSpace($password)) { throw 'Missing GitHub Actions secret: RDP_PASSWORD' }
@@ -75,12 +83,15 @@ jobs:
           if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) { throw 'RDP user creation failed.' }
           "RDP_USERNAME=$username" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host 'RDP account AF created successfully.'
+          Write-Host '[SUCCESS] RDP account verified'
 
       - name: Install Tailscale
+        id: tailscale_install
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) { throw 'Missing GitHub Actions secret: TAILSCALE_AUTH_KEY' }
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) { Write-Warning 'TAILSCALE_AUTH_KEY is not available to this job; interactive browser login will be used.' }
+          Write-Host '[START] Install Tailscale'
           $installer = Join-Path $env:TEMP 'tailscale-setup.msi'
           Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $installer
           $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$installer`"", '/qn', '/norestart') -Wait -PassThru
@@ -88,43 +99,80 @@ jobs:
           if ($process.ExitCode -notin @(0, 3010)) { throw "Tailscale installer failed: $($process.ExitCode)" }
           $tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
           if (-not (Test-Path $tailscaleExe)) { throw 'Tailscale was not installed.' }
+          Write-Host '[SUCCESS] Tailscale installed'
 
-      - name: Connect to Tailscale (interactive login button)
+      - name: Connect to Tailscale (auth key or interactive login)
+        id: tailscale_connect
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Connect to Tailscale'
           $tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+          if (-not (Test-Path $tailscaleExe)) { throw 'Tailscale CLI was not found after installation.' }
           $hostname = "gh-rdp-$env:GITHUB_RUN_ID"
+          $logOut = Join-Path $env:TEMP 'tailscale-up.stdout.log'
+          $logErr = Join-Path $env:TEMP 'tailscale-up.stderr.log'
+          Remove-Item $logOut, $logErr -Force -ErrorAction SilentlyContinue
 
-          # Start Tailscale without an auth key so it prints a one-time browser login URL.
-          $upOutput = & $tailscaleExe up --hostname=$hostname 2>&1 | Out-String
-          Write-Host $upOutput
-          $loginMatch = [regex]::Match($upOutput, 'https://login\.tailscale\.com/a/[A-Za-z0-9]+')
-          if ($loginMatch.Success) {
-            $loginUrl = $loginMatch.Value
-            Write-Host "Open this Tailscale login URL to authorize the temporary RDP machine: $loginUrl"
-            "## Tailscale login required`n`n[**Click here to log in and authorize this RDP machine**]($loginUrl)`n`nAfter approving it, return to this run; the workflow will continue automatically." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if (-not [string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            Write-Host '[START] Tailscale auth-key login selected.'
+            Write-Host 'TAILSCALE_AUTH_KEY secret detected. Authenticating this runner automatically.'
+            $args = @('up', "--authkey=$($env:TS_AUTHKEY)", "--hostname=$hostname", '--accept-routes=false')
+          } else {
+            Write-Host '[START] Interactive Tailscale browser login selected.'
+            Write-Host 'No TAILSCALE_AUTH_KEY was exposed to this job. Starting interactive browser authentication.'
+            $args = @('up', "--hostname=$hostname", '--accept-routes=false')
           }
 
-          # Wait up to 15 minutes for browser authorization and a Tailscale IP.
+          # Run asynchronously so the login URL is captured and published immediately.
+          $proc = Start-Process -FilePath $tailscaleExe -ArgumentList $args -PassThru -NoNewWindow `
+            -RedirectStandardOutput $logOut -RedirectStandardError $logErr
+          $waitSeconds = 900
           $tsIP = $null
-          for ($i = 0; $i -lt 90 -and -not $tsIP; $i++) {
-            Start-Sleep -Seconds 10
+          $urlShown = $false
+          for ($elapsed = 0; $elapsed -lt $waitSeconds -and -not $tsIP; $elapsed += 3) {
+            Start-Sleep -Seconds 3
+            $cliText = ''
+            if (Test-Path $logOut) { $cliText += (Get-Content $logOut -Raw -ErrorAction SilentlyContinue) }
+            if (Test-Path $logErr) { $cliText += "`n" + (Get-Content $logErr -Raw -ErrorAction SilentlyContinue) }
+
+            if (-not $urlShown) {
+              $match = [regex]::Match($cliText, 'https://login\.tailscale\.com/[^\s"''<>]+')
+              if ($match.Success) {
+                $loginUrl = $match.Value.TrimEnd('.', ',', ')', ']')
+                Write-Host "Tailscale login URL: $loginUrl"
+                "## Tailscale authorization`n`n[**Open this link to authorize the RDP machine**]($loginUrl)`n`nAfter approving it, return to this workflow. Keep this run active." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+                $urlShown = $true
+              }
+            }
+
             $candidate = (& $tailscaleExe ip -4 2>$null | Select-Object -First 1)
             if ($candidate) { $candidate = $candidate.Trim() }
-            if ($candidate -match '^100\.') { $tsIP = $candidate }
-            elseif (($i % 6) -eq 0) { Write-Host 'Waiting for Tailscale browser login...' }
+            if ($candidate -match '^100\.') { $tsIP = $candidate; break }
+            if ($proc.HasExited -and $proc.ExitCode -ne 0) {
+              if (Test-Path $logOut) { Get-Content $logOut | Write-Host }
+              if (Test-Path $logErr) { Get-Content $logErr | Write-Host }
+              throw "Tailscale 'up' exited with code $($proc.ExitCode) before a Tailscale IP was assigned."
+            }
+            if (($elapsed % 30) -eq 0) { Write-Host "Waiting for Tailscale authorization/connection... ($elapsed seconds elapsed)" }
           }
-          if (-not $tsIP) { throw 'Tailscale login was not completed within 15 minutes. Open the login button in the job summary and rerun if needed.' }
+          if (-not $tsIP) {
+            if (Test-Path $logOut) { Get-Content $logOut | Write-Host }
+            if (Test-Path $logErr) { Get-Content $logErr | Write-Host }
+            throw 'No Tailscale IP was assigned within 15 minutes. If using an Environment secret, attach that GitHub Environment to this job; otherwise complete the login link in the Actions summary.'
+          }
           "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Tailscale connected. IP: $tsIP"
+          Write-Host '[SUCCESS] Tailscale connection verified'
 
       - name: Download and extract essentials ZIP
+        id: essentials
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Download and extract essentials ZIP'
           if ([string]::IsNullOrWhiteSpace($env:ESSENTIALS_ZIP_URL)) {
-            Write-Warning 'ESSENTIALS_ZIP_URL secret is missing; skipping ZIP download.'
+            Write-Warning '[SKIPPED] ESSENTIALS_ZIP_URL secret is missing; ZIP download skipped.'
           } else {
             $toolsDir = 'C:\Tools'
             $zipPath = Join-Path $toolsDir 'Essentials.zip'
@@ -140,12 +188,15 @@ jobs:
             Write-Host "Extracted ZIP to $extractDir"
             Get-ChildItem -LiteralPath $extractDir -Recurse -File | Select-Object FullName, Length, Extension | Format-Table -AutoSize
             Write-Host 'For safety, unknown EXE/MSI installers are not run automatically.'
+            Write-Host '[SUCCESS] ZIP downloaded, validated and extracted.'
           }
 
       - name: Install MKVToolNix, HandBrake and DCP-o-matic
+        id: media_install
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Install MKVToolNix, HandBrake and DCP-o-matic'
           $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
           if (-not $winget) { throw 'WinGet is not available on this runner; cannot install the media applications.' }
 
@@ -155,25 +206,29 @@ jobs:
             'HandBrake.HandBrake'
           )
           foreach ($id in $packages) {
-            Write-Host "Installing $id ..."
+            Write-Host "[START] Installing $id ..."
             & $winget.Source install --id $id --exact --silent --scope machine --accept-package-agreements --accept-source-agreements --disable-interactivity
-            if ($LASTEXITCODE -ne 0) { throw "WinGet installation failed for $id (exit $LASTEXITCODE)." }
+            $installExit = $LASTEXITCODE
+            if ($installExit -ne 0) { Write-Host "[FAILED] $id installer exit code: $installExit"; throw "WinGet installation failed for $id (exit $installExit)." }
+            Write-Host "[SUCCESS] $id installation command completed."
           }
 
           # DCP-o-matic is downloaded from its official Windows 64-bit download page.
           $dcpUrl = 'https://www.dcpomatic.com/dl?id=windows-64&paid=0&version=2.18.52'
           $dcpInstaller = Join-Path $env:TEMP 'dcp-o-matic-windows-x64.exe'
-          Write-Host 'Downloading DCP-o-matic from its official website ...'
+          Write-Host '[START] Downloading DCP-o-matic from its official website ...'
           Invoke-WebRequest -Uri $dcpUrl -OutFile $dcpInstaller -MaximumRedirection 10
           if (-not (Test-Path $dcpInstaller) -or (Get-Item $dcpInstaller).Length -lt 1MB) { throw 'DCP-o-matic download did not return a valid installer.' }
           $signature = Get-AuthenticodeSignature -FilePath $dcpInstaller
           if ($signature.Status -notin @('Valid', 'NotSigned')) { throw "DCP-o-matic installer signature check failed: $($signature.Status)" }
           Write-Host "DCP-o-matic installer signature status: $($signature.Status)"
           $dcpProcess = Start-Process -FilePath $dcpInstaller -ArgumentList '/S' -Wait -PassThru
-          if ($dcpProcess.ExitCode -ne 0) { throw "DCP-o-matic installer failed with exit code $($dcpProcess.ExitCode)." }
+          if ($dcpProcess.ExitCode -ne 0) { Write-Host "[FAILED] DCP-o-matic installer exit code: $($dcpProcess.ExitCode)"; throw "DCP-o-matic installer failed with exit code $($dcpProcess.ExitCode)." }
+          Write-Host '[SUCCESS] DCP-o-matic installer returned success.'
           Remove-Item $dcpInstaller -Force -ErrorAction SilentlyContinue
 
           Write-Host 'Media application installation commands completed.'
+          Write-Host '[SUCCESS] All three application installer commands returned success.'
           @'
           ## Media applications
           - MKVToolNix: installed using WinGet (`MoritzBunkus.MKVToolNix`).
@@ -182,35 +237,56 @@ jobs:
           '@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Verify RDP listener
+        id: rdp_verify
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Verify RDP listener'
           $listener = $null
           for ($i = 0; $i -lt 20 -and -not $listener; $i++) {
             $listener = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $listener) { Start-Sleep -Seconds 3 }
           }
-          if (-not $listener) { throw 'RDP is not listening on TCP port 3389.' }
+          if (-not $listener) { Write-Host '[FAILED] RDP TCP port 3389 is not listening.'; throw 'RDP is not listening on TCP port 3389.' }
           Write-Host "RDP listener is active. Tailscale address: $env:TAILSCALE_IP"
+          Write-Host '[SUCCESS] RDP listener verified'
 
-      - name: Publish RDP connection details
+      - name: Publish final RDP connection details
+        id: rdp_details
         shell: pwsh
         run: |
-          @"
-          ## RDP is ready
-          - **Address:** ``$env:TAILSCALE_IP``
-          - **Username:** ``AF``
-          - **Password:** Use the value stored in the GitHub ``RDP_PASSWORD`` secret.
-          - **Upload watch folder:** ``C:\Encode\ToUpload``
-          - **Six-hour stop:** ``$env:RDP_DEADLINE``
-          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Publish final RDP connection details'
           New-Item -ItemType Directory -Path 'C:\Encode\ToUpload' -Force | Out-Null
           New-Item -ItemType Directory -Path 'C:\Encode\Uploaded' -Force | Out-Null
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_IP)) { throw 'TAILSCALE_IP is empty; cannot publish RDP details.' }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) { throw 'RDP_PASSWORD is empty; set this GitHub Actions secret.' }
+          # GitHub will mask the secret in logs and summaries even when echoed.
+          Write-Output "::add-mask::$env:RDP_PASSWORD"
+          Write-Host ''
+          Write-Host '================ FINAL RDP CONNECTION DETAILS ================'
+          Write-Host "RDP IP: $env:TAILSCALE_IP"
+          Write-Host 'RDP Username: AF'
+          Write-Host "RDP Password: $env:RDP_PASSWORD"
+          Write-Host "Scheduled stop: $env:RDP_DEADLINE"
+          Write-Host '=============================================================='
+          @"
+          ## Final RDP connection details
+          - **IP:** ``$env:TAILSCALE_IP``
+          - **Username:** ``AF``
+          - **Password:** GitHub masks secret values in logs and summaries. Retrieve it from the Actions secret named ``RDP_PASSWORD``.
+          - **Upload watch folder:** ``C:\Encode\ToUpload``
+          - **Scheduled stop:** ``$env:RDP_DEADLINE``
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host '[SUCCESS] RDP details published; GitHub masks the password value.'
 
       - name: Maintain RDP and upload completed files to Gofile
+        id: maintain
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
+          Write-Host '[START] Maintain RDP and monitor Gofile uploads'
+          Write-Host "RDP IP: $env:TAILSCALE_IP | Username: AF | Password: [MASKED BY GITHUB]"
           Add-Type -AssemblyName System.Net.Http
           $watchDir = 'C:\Encode\ToUpload'
           $uploadedDir = 'C:\Encode\Uploaded'
@@ -292,4 +368,40 @@ jobs:
           } finally {
             if ($client) { $client.Dispose() }
           }
-          Write-Host 'Six-hour timer reached; workflow is ending.'
+          Write-Host '[SUCCESS] Six-hour timer reached; workflow is ending.'
+
+      - name: Final process status report
+        if: always()
+        shell: pwsh
+        env:
+          COUNTDOWN_OUTCOME: ${{ steps.countdown.outcome }}
+          RDP_CONFIG_OUTCOME: ${{ steps.rdp_config.outcome }}
+          CREATE_USER_OUTCOME: ${{ steps.create_user.outcome }}
+          TAILSCALE_INSTALL_OUTCOME: ${{ steps.tailscale_install.outcome }}
+          TAILSCALE_CONNECT_OUTCOME: ${{ steps.tailscale_connect.outcome }}
+          ESSENTIALS_OUTCOME: ${{ steps.essentials.outcome }}
+          MEDIA_INSTALL_OUTCOME: ${{ steps.media_install.outcome }}
+          RDP_VERIFY_OUTCOME: ${{ steps.rdp_verify.outcome }}
+          RDP_DETAILS_OUTCOME: ${{ steps.rdp_details.outcome }}
+          MAINTAIN_OUTCOME: ${{ steps.maintain.outcome }}
+        run: |
+          Write-Host '================ FINAL PROCESS STATUS ================'
+          $statuses = [ordered]@{
+            'Six-hour countdown' = $env:COUNTDOWN_OUTCOME
+            'RDP and firewall configuration' = $env:RDP_CONFIG_OUTCOME
+            'Create RDP user AF' = $env:CREATE_USER_OUTCOME
+            'Install Tailscale' = $env:TAILSCALE_INSTALL_OUTCOME
+            'Connect to Tailscale' = $env:TAILSCALE_CONNECT_OUTCOME
+            'Download/extract essentials ZIP' = $env:ESSENTIALS_OUTCOME
+            'Install MKVToolNix/HandBrake/DCP-o-matic' = $env:MEDIA_INSTALL_OUTCOME
+            'Verify RDP listener' = $env:RDP_VERIFY_OUTCOME
+            'Publish RDP details' = $env:RDP_DETAILS_OUTCOME
+            'Maintain RDP/Gofile uploads' = $env:MAINTAIN_OUTCOME
+          }
+          foreach ($entry in $statuses.GetEnumerator()) {
+            $state = if ([string]::IsNullOrWhiteSpace($entry.Value)) { 'not_run' } else { $entry.Value }
+            $line = '[{0}] {1}: {2}' -f $(if ($state -eq 'success') { 'SUCCESS' } elseif ($state -eq 'skipped' -or $state -eq 'not_run') { 'SKIPPED' } else { 'FAILED' }), $entry.Key, $state
+            Write-Host $line
+            $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          Write-Host '======================================================='
