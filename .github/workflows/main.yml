@@ -325,20 +325,31 @@ jobs:
             Write-Host "[SUCCESS] HandBrake installed and verified: $exe"
           } catch { $status['HandBrake'] = 'FAILED'; Write-Error "[FAILED] HandBrake: $($_.Exception.Message)"; throw }
 
-          # MKVToolNix: official vendor download page; NSIS /S switch.
+          # MKVToolNix: its GitHub repository is a source/mirror repository and
+          # explicitly does NOT publish Windows installer binaries. Resolve the
+          # current x64 installer filename from the official project's download
+          # page, then build the documented official release-file URL.
           try {
-            $mkvPage = Invoke-WebRequest -Uri 'https://mkvtoolnix.download/downloads.html' -UseBasicParsing
-            $mkvUrl = [regex]::Match($mkvPage.Content, 'https://[^"''\s>]*mkvtoolnix-64-bit-[^"''\s>]*-setup\.exe').Value
-            if (-not $mkvUrl) { throw 'Could not find the official 64-bit MKVToolNix installer link.' }
-            $mkvInstaller = Join-Path $env:DOWNLOADS_DIR 'MKVToolNix-setup.exe'
+            Write-Host '[PROCESS] Resolve MKVToolNix x64 installer from official release listing.'
+            $mkvPage = Invoke-WebRequest -Uri 'https://mkvtoolnix.download/downloads.html' -UseBasicParsing -Headers @{ 'User-Agent'='AF-RDP-Workflow' } -TimeoutSec 60
+            $mkvMatch = [regex]::Match($mkvPage.Content, 'mkvtoolnix-64-bit-(\d+\.\d+)-setup\.exe')
+            if (-not $mkvMatch.Success) { throw 'Official MKVToolNix page did not contain an x64 installer filename; refusing to guess a version.' }
+            $mkvVersion = $mkvMatch.Groups[1].Value
+            $mkvFile = "mkvtoolnix-64-bit-$mkvVersion-setup.exe"
+            $mkvUrl = "https://mkvtoolnix.download/windows/releases/$mkvVersion/$mkvFile"
+            Write-Host "[INFO] MKVToolNix version: $mkvVersion"
+            Write-Host "[INFO] Official installer URL: $mkvUrl"
+            $mkvInstaller = Join-Path $env:DOWNLOADS_DIR $mkvFile
             Invoke-InstallerDownload $mkvUrl $mkvInstaller
+            Write-Host '[PROCESS] Run MKVToolNix installer unattended (/S).'
             $p = Start-Process -FilePath $mkvInstaller -ArgumentList '/S' -Wait -PassThru
             Write-Host "[PROCESS] MKVToolNix installer exit code: $($p.ExitCode)"
-            Start-Sleep -Seconds 3
+            if ($p.ExitCode -notin @(0,3010)) { throw "MKVToolNix installer returned exit code $($p.ExitCode)." }
+            Start-Sleep -Seconds 5
             $exe = Find-InstalledExe @('mkvtoolnix-gui.exe','mkvmerge.exe')
-            if (-not $exe) { throw "MKVToolNix executable not found after installer exit $($p.ExitCode)." }
+            if (-not $exe) { throw "MKVToolNix installer completed (exit $($p.ExitCode)) but executable verification failed." }
             $status['MKVToolNix'] = 'SUCCESS'
-            Write-Host "[SUCCESS] MKVToolNix installed: $exe"
+            Write-Host "[SUCCESS] MKVToolNix installed and verified: $exe"
           } catch { $status['MKVToolNix'] = 'FAILED'; Write-Error "[FAILED] MKVToolNix: $($_.Exception.Message)"; throw }
 
           # DCP-o-matic: official 64-bit download page. Try its NSIS unattended switch;
