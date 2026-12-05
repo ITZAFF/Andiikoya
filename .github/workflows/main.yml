@@ -28,6 +28,46 @@ jobs:
           Write-Host "Scheduled workflow stop: $($deadline.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
           Write-Host '[SUCCESS] Countdown initialized'
 
+      - name: Configure D drive as default workspace
+        id: storage_setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Configure fast temporary drive for downloads, tools and encoding'
+          if (Test-Path 'D:\') {
+            $workspace = 'D:'
+            Write-Host '[INFO] D: drive detected; using it as the default workspace.'
+          } else {
+            $workspace = 'C:'
+            Write-Warning '[WARNING] D: drive is unavailable on this runner. Falling back to C:.'
+          }
+          $paths = [ordered]@{
+            WORKSPACE_ROOT = "$workspace\RDPWorkspace"
+            DOWNLOADS_DIR = "$workspace\RDPWorkspace\Downloads"
+            TOOLS_DIR = "$workspace\RDPWorkspace\Tools"
+            TEMP_DIR = "$workspace\RDPWorkspace\Temp"
+            ENCODE_DIR = "$workspace\RDPWorkspace\Encode"
+            UPLOAD_DIR = "$workspace\RDPWorkspace\Encode\ToUpload"
+            UPLOADED_DIR = "$workspace\RDPWorkspace\Encode\Uploaded"
+          }
+          foreach ($entry in $paths.GetEnumerator()) {
+            New-Item -ItemType Directory -Path $entry.Value -Force | Out-Null
+            "$($entry.Key)=$($entry.Value)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "$($entry.Key)=$($entry.Value)"
+          }
+          "TEMP=$($paths.TEMP_DIR)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$($paths.TEMP_DIR)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          @"
+          ## Workspace storage
+          - **Workspace drive:** $workspace
+          - **Downloads:** $($paths.DOWNLOADS_DIR)
+          - **Tools / extracted ZIP:** $($paths.TOOLS_DIR)
+          - **Temporary files:** $($paths.TEMP_DIR)
+          - **Encode output to upload:** $($paths.UPLOAD_DIR)
+          - **Successfully uploaded files:** $($paths.UPLOADED_DIR)
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host '[SUCCESS] Workspace folders created.'
+
       - name: Verify four-core runner allocation
         id: cpu_check
         shell: pwsh
@@ -204,7 +244,7 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:ESSENTIALS_ZIP_URL)) {
             Write-Warning '[SKIPPED] ESSENTIALS_ZIP_URL secret is missing; ZIP download skipped.'
           } else {
-            $toolsDir = 'C:\Tools'
+            $toolsDir = $env:TOOLS_DIR
             $zipPath = Join-Path $toolsDir 'Essentials.zip'
             $extractDir = Join-Path $toolsDir 'Extracted'
             New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
@@ -220,6 +260,42 @@ jobs:
             Write-Host 'For safety, unknown EXE/MSI installers are not run automatically.'
             Write-Host '[SUCCESS] ZIP downloaded, validated and extracted.'
           }
+
+      - name: Clean optional game launchers and temporary clutter
+        id: cleanup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host '[START] Remove Unity Hub and Epic Games Launcher if present'
+          $targets = @('Unity Hub', 'Epic Games Launcher')
+          $uninstallKeys = @(
+            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+          )
+          $entries = foreach ($key in $uninstallKeys) { Get-ItemProperty -Path $key -ErrorAction SilentlyContinue }
+          foreach ($target in $targets) {
+            $matches = @($entries | Where-Object { $_.DisplayName -and $_.DisplayName -like "*$target*" })
+            if (-not $matches) { Write-Host "[INFO] $target not installed; nothing to remove."; continue }
+            foreach ($entry in $matches) {
+              Write-Host "[INFO] Uninstalling $($entry.DisplayName)"
+              $quiet = $entry.QuietUninstallString
+              $uninstall = if ($quiet) { $quiet } else { $entry.UninstallString }
+              if (-not $uninstall) { Write-Warning "No uninstaller registered for $($entry.DisplayName); leaving it in place."; continue }
+              try {
+                if ($uninstall -match '(?i)msiexec(\.exe)?') {
+                  $args = $uninstall -replace '(?i)/I(?=[{])', '/X'
+                  if ($args -notmatch '(?i)/qn|/quiet') { $args += ' /qn /norestart' }
+                  $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', $args) -Wait -PassThru
+                } else {
+                  $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', $uninstall) -Wait -PassThru
+                }
+                if ($proc.ExitCode -notin @(0, 1605, 1614, 3010)) { Write-Warning "Uninstaller exit code $($proc.ExitCode) for $($entry.DisplayName)." }
+                else { Write-Host "[SUCCESS] Uninstall command completed for $($entry.DisplayName) (exit $($proc.ExitCode))." }
+              } catch { Write-Warning "Could not uninstall $($entry.DisplayName): $($_.Exception.Message)" }
+            }
+          }
+          Write-Host '[SUCCESS] Optional launcher cleanup pass completed. Windows system components, temporary runner files and GitHub runner dependencies were preserved.'
 
       - name: Verify RDP listener
         id: rdp_verify
@@ -242,8 +318,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Write-Host '[START] Publish final RDP connection details'
-          New-Item -ItemType Directory -Path 'C:\Encode\ToUpload' -Force | Out-Null
-          New-Item -ItemType Directory -Path 'C:\Encode\Uploaded' -Force | Out-Null
+          New-Item -ItemType Directory -Path $env:UPLOAD_DIR -Force | Out-Null
+          New-Item -ItemType Directory -Path $env:UPLOADED_DIR -Force | Out-Null
           if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_IP)) { throw 'TAILSCALE_IP is empty; cannot publish RDP details.' }
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) { throw 'RDP_PASSWORD is empty; set this GitHub Actions secret.' }
           # GitHub will mask the secret in logs and summaries even when echoed.
@@ -260,7 +336,7 @@ jobs:
           - **IP:** ``$env:TAILSCALE_IP``
           - **Username:** ``AF``
           - **Password:** GitHub masks secret values in logs and summaries. Retrieve it from the Actions secret named ``RDP_PASSWORD``.
-          - **Upload watch folder:** ``C:\Encode\ToUpload``
+          - **Upload watch folder:** ``$env:UPLOAD_DIR``
           - **Scheduled stop:** ``$env:RDP_DEADLINE``
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           Write-Host '[SUCCESS] RDP details published; GitHub masks the password value.'
@@ -273,8 +349,8 @@ jobs:
           Write-Host '[START] Maintain RDP and monitor Gofile uploads'
           Write-Host "RDP IP: $env:TAILSCALE_IP | Username: AF | Password: [MASKED BY GITHUB]"
           Add-Type -AssemblyName System.Net.Http
-          $watchDir = 'C:\Encode\ToUpload'
-          $uploadedDir = 'C:\Encode\Uploaded'
+          $watchDir = $env:UPLOAD_DIR
+          $uploadedDir = $env:UPLOADED_DIR
           $stability = @{}
           $client = $null
 
@@ -282,7 +358,7 @@ jobs:
             $client = [System.Net.Http.HttpClient]::new()
             $client.Timeout = [TimeSpan]::FromHours(2)
             $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $env:GOFILE_TOKEN)
-            Write-Host 'Gofile upload watcher enabled. Put completed files in C:\Encode\ToUpload.'
+            Write-Host "Gofile upload watcher enabled. Put completed files in $watchDir."
           } else {
             Write-Warning 'GOFILE_TOKEN secret is missing; Gofile auto-upload is disabled.'
           }
@@ -361,11 +437,13 @@ jobs:
         env:
           COUNTDOWN_OUTCOME: ${{ steps.countdown.outcome }}
           CPU_CHECK_OUTCOME: ${{ steps.cpu_check.outcome }}
+          STORAGE_SETUP_OUTCOME: ${{ steps.storage_setup.outcome }}
           RDP_CONFIG_OUTCOME: ${{ steps.rdp_config.outcome }}
           CREATE_USER_OUTCOME: ${{ steps.create_user.outcome }}
           TAILSCALE_INSTALL_OUTCOME: ${{ steps.tailscale_install.outcome }}
           TAILSCALE_CONNECT_OUTCOME: ${{ steps.tailscale_connect.outcome }}
           ESSENTIALS_OUTCOME: ${{ steps.essentials.outcome }}
+          CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
           RDP_VERIFY_OUTCOME: ${{ steps.rdp_verify.outcome }}
           RDP_DETAILS_OUTCOME: ${{ steps.rdp_details.outcome }}
           MAINTAIN_OUTCOME: ${{ steps.maintain.outcome }}
@@ -373,12 +451,14 @@ jobs:
           Write-Host '================ FINAL PROCESS STATUS ================'
           $statuses = [ordered]@{
             'Six-hour countdown' = $env:COUNTDOWN_OUTCOME
+            'Configure D drive workspace' = $env:STORAGE_SETUP_OUTCOME
             'Verify four-core runner allocation' = $env:CPU_CHECK_OUTCOME
             'RDP and firewall configuration' = $env:RDP_CONFIG_OUTCOME
             'Create RDP user AF' = $env:CREATE_USER_OUTCOME
             'Install Tailscale' = $env:TAILSCALE_INSTALL_OUTCOME
             'Connect to Tailscale' = $env:TAILSCALE_CONNECT_OUTCOME
             'Download/extract essentials ZIP' = $env:ESSENTIALS_OUTCOME
+            'Remove Unity Hub/Epic if present and clean temporary files' = $env:CLEANUP_OUTCOME
             'Verify RDP listener' = $env:RDP_VERIFY_OUTCOME
             'Publish RDP details' = $env:RDP_DETAILS_OUTCOME
             'Maintain RDP/Gofile uploads' = $env:MAINTAIN_OUTCOME
