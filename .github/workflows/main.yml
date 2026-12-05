@@ -352,64 +352,59 @@ jobs:
             Write-Host "[SUCCESS] MKVToolNix installed and verified: $exe"
           } catch { $status['MKVToolNix'] = 'FAILED'; Write-Error "[FAILED] MKVToolNix: $($_.Exception.Message)"; }
 
-          # DCP-o-matic: use the official Windows x64 download route. The
-          # project's GitHub mirror contains source code, not Windows installer
-          # release assets; do not substitute an untrusted third-party binary.
+          # DCP-o-matic: use the exact official download URL supplied by the user.
+          # The /dl endpoint redirects to the installer; do not scrape HTML for an .exe link.
           try {
-            Write-Host '[PROCESS] Resolve latest official DCP-o-matic Windows x64 installer.'
-            $dcpPage = Invoke-WebRequest -Uri 'https://dcpomatic.com/download.php' -UseBasicParsing -Headers @{ 'User-Agent'='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'; 'Accept'='text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' } -TimeoutSec 60
-            $versionMatch = [regex]::Match($dcpPage.Content, 'Stable release:\s*</?[^>]*>\s*([0-9]+\.[0-9]+\.[0-9]+)|Stable release:\s*([0-9]+\.[0-9]+\.[0-9]+)')
-            $dcpVersion = if ($versionMatch.Groups[1].Success) { $versionMatch.Groups[1].Value } elseif ($versionMatch.Groups[2].Success) { $versionMatch.Groups[2].Value } else { $null }
-            if (-not $dcpVersion) { throw 'Could not determine DCP-o-matic stable version from official download page.' }
-            $dcpLanding = "https://dcpomatic.com/dl?id=windows-64&paid=0&version=$dcpVersion"
-            $headers = @{
-              'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
-              'Accept' = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-              'Referer' = 'https://dcpomatic.com/download.php'
-            }
-            Write-Host "[INFO] DCP-o-matic version: $dcpVersion"
-            Write-Host "[DOWNLOAD] Official download landing page: $dcpLanding"
-            $landing = Invoke-WebRequest -Uri $dcpLanding -UseBasicParsing -Headers $headers -MaximumRedirection 10 -TimeoutSec 90
-            $hrefs = [regex]::Matches($landing.Content, '(?i)href=["'']([^"'']+)["'']') | ForEach-Object { $_.Groups[1].Value }
-            $dcpLink = $hrefs | Where-Object { $_ -match '(?i)\.exe(?:\?|$)' } | Select-Object -First 1
-            if (-not $dcpLink) {
-              # Some releases return the installer as a redirect rather than an HTML link.
-              $dcpLink = $landing.BaseResponse.ResponseUri.AbsoluteUri
-              if ($dcpLink -notmatch '(?i)\.exe(?:\?|$)') { $dcpLink = $null }
-            }
-            if (-not $dcpLink) { throw "Official DCP-o-matic download page did not expose a direct installer URL. The source repository on GitHub does not publish Windows installer binaries. Manual download: $dcpLanding" }
-            $dcpUrl = [uri]::new([uri]$dcpLanding, $dcpLink).AbsoluteUri
-            $dcpInstaller = Join-Path $env:DOWNLOADS_DIR 'DCP-o-matic-setup.exe'
+            $dcpVersion = '2.18.52'
+            $dcpUrl = 'https://dcpomatic.com/dl?id=windows-64&version=2.18.52'
+            $dcpInstaller = Join-Path $env:DOWNLOADS_DIR 'DCP-o-matic-2.18.52-windows-x64.exe'
+            Write-Host "[INFO] DCP-o-matic version pinned to $dcpVersion (official Windows x64 endpoint)."
+            Write-Host "[DOWNLOAD] $dcpUrl"
             $downloaded = $false
             for ($attempt = 1; $attempt -le 3 -and -not $downloaded; $attempt++) {
               try {
-                Write-Host "[PROCESS] Download DCP-o-matic installer attempt $attempt/3."
-                Invoke-WebRequest -Uri $dcpUrl -OutFile $dcpInstaller -UseBasicParsing -Headers $headers -MaximumRedirection 10 -TimeoutSec 180
-                if ((Test-Path $dcpInstaller) -and (Get-Item $dcpInstaller).Length -gt 10MB) { $downloaded = $true }
-                else { throw 'Downloaded file is missing or smaller than 10 MB; it may be an HTML error page.' }
+                Write-Host "[PROCESS] Download DCP-o-matic attempt $attempt/3 using curl redirect-following."
+                if (Test-Path $dcpInstaller) { Remove-Item $dcpInstaller -Force }
+                $curlArgs = @('-fL','--retry','2','--retry-delay','3','--connect-timeout','30','--max-time','600',
+                  '-A','Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
+                  '-e','https://dcpomatic.com/download.php', '-o',$dcpInstaller, $dcpUrl,
+                  '-w','HTTP_STATUS:%{http_code} FINAL_URL:%{url_effective}')
+                $curlOutput = & curl.exe @curlArgs 2>&1
+                $curlExit = $LASTEXITCODE
+                $curlOutput | ForEach-Object { Write-Host $_ }
+                Write-Host "[PROCESS] curl exit code: $curlExit"
+                if ($curlExit -ne 0) { throw "curl download failed with exit code $curlExit." }
+                if (-not (Test-Path $dcpInstaller)) { throw 'DCP-o-matic installer file was not created.' }
+                $file = Get-Item $dcpInstaller
+                if ($file.Length -lt 10MB) { throw "Downloaded file is too small ($($file.Length) bytes); likely an HTML error response, not the installer." }
+                $stream = [System.IO.File]::OpenRead($dcpInstaller)
+                try { $b1=$stream.ReadByte(); $b2=$stream.ReadByte() } finally { $stream.Dispose() }
+                if ($b1 -ne 0x4D -or $b2 -ne 0x5A) { throw 'Downloaded file does not have a Windows PE (MZ) signature.' }
+                $downloaded = $true
+                Write-Host "[SUCCESS] DCP-o-matic installer downloaded and PE signature verified ($($file.Length) bytes)."
               } catch {
                 Write-Warning "DCP-o-matic download attempt $attempt failed: $($_.Exception.Message)"
                 Remove-Item $dcpInstaller -Force -ErrorAction SilentlyContinue
                 if ($attempt -lt 3) { Start-Sleep -Seconds (5 * $attempt) }
               }
             }
-            if (-not $downloaded) { throw "DCP-o-matic official host refused or failed the installer download (HTTP 403 or other download error). GitHub mirror has source only, not a Windows installer. Open $dcpLanding in the RDP browser to download manually; no third-party executable was used." }
-            Write-Host '[PROCESS] Run DCP-o-matic installer unattended; try common Inno Setup and NSIS quiet switches.'
+            if (-not $downloaded) { throw "Could not download the official DCP-o-matic installer from $dcpUrl after 3 attempts." }
+
+            Write-Host '[PROCESS] Run DCP-o-matic installer with unattended switches.'
             $p = Start-Process -FilePath $dcpInstaller -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
             Write-Host "[PROCESS] DCP-o-matic installer exit code: $($p.ExitCode)"
             if ($p.ExitCode -notin @(0,3010)) {
-              Write-Warning "Inno-style silent switch returned $($p.ExitCode); retrying NSIS /S."
+              Write-Warning "Inno-style switches returned $($p.ExitCode); retrying with NSIS /S."
               $p = Start-Process -FilePath $dcpInstaller -ArgumentList @('/S') -Wait -PassThru
               Write-Host "[PROCESS] DCP-o-matic NSIS retry exit code: $($p.ExitCode)"
             }
             if ($p.ExitCode -notin @(0,3010)) { throw "DCP-o-matic installer returned exit code $($p.ExitCode)." }
-            Start-Sleep -Seconds 8
+            Start-Sleep -Seconds 10
             $exe = Find-InstalledExe @('dcpomatic.exe')
-            if (-not $exe) { throw 'DCP-o-matic installer completed but dcpomatic.exe verification failed. The vendor documents a click-through installer; unattended switches may not be supported.' }
+            if (-not $exe) { throw 'Installer returned success but dcpomatic.exe could not be found; installation verification failed.' }
             $status['DCP-o-matic'] = 'SUCCESS'
-            Write-Host "[SUCCESS] DCP-o-matic installed and verified: $exe"
+            Write-Host "[SUCCESS] DCP-o-matic $dcpVersion installed and verified: $exe"
           } catch { $status['DCP-o-matic'] = 'FAILED'; Write-Error "[FAILED] DCP-o-matic: $($_.Exception.Message)"; }
-
           foreach ($entry in $status.GetEnumerator()) { Write-Host "[APP STATUS] $($entry.Key): $($entry.Value)" }
           $failedApps = @($status.GetEnumerator() | Where-Object { $_.Value -ne 'SUCCESS' })
           @"
