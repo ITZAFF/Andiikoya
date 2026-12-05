@@ -13,6 +13,7 @@ jobs:
       GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
       GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
       RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
 
     steps:
       - name: Start six-hour RDP countdown
