@@ -261,86 +261,95 @@ jobs:
             Write-Host '[SUCCESS] ZIP downloaded, validated and extracted.'
           }
 
-      - name: Install HandBrake, MKVToolNix and DCP-o-matic
+      - name: Install HandBrake, MKVToolNix and DCP-o-matic (without WinGet)
         id: media_apps
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host '[START] Install and verify required media applications'
+          Write-Host '[START] Install media applications using direct vendor installers; WinGet is not required.'
           $logDir = Join-Path $env:TOOLS_DIR 'InstallLogs'
           New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-          $results = [ordered]@{}
+          $status = [ordered]@{}
 
-          # Locate WinGet. GitHub's Windows Server 2022 image normally includes it;
-          # fail clearly rather than silently reporting an installation that did not happen.
-          $winget = (Get-Command winget.exe -ErrorAction SilentlyContinue).Source
-          if (-not $winget) {
-            $candidate = Get-ChildItem "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue |
-              Sort-Object FullName -Descending | Select-Object -First 1
-            if ($candidate) { $winget = $candidate.FullName }
-          }
-          if (-not $winget) { throw 'WinGet is not available on this Windows Server 2022 image. Cannot safely install HandBrake and MKVToolNix via the verified package manifests.' }
-
-          $packages = @(
-            @{ Name='HandBrake'; Id='HandBrake.HandBrake'; Verify=@('HandBrake.exe') },
-            @{ Name='MKVToolNix'; Id='MoritzBunkus.MKVToolNix'; Verify=@('mkvtoolnix-gui.exe','mkvmerge.exe') }
-          )
-          foreach ($pkg in $packages) {
-            Write-Host "[START] Installing $($pkg.Name) ($($pkg.Id))"
-            $log = Join-Path $logDir ($pkg.Name.Replace(' ','_') + '.log')
-            & $winget install --id $pkg.Id --exact --source winget --architecture x64 --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --log $log
-            $exit = $LASTEXITCODE
-            if ($exit -notin @(0, -1978335189)) {
-              # WinGet can return a package-already-installed result on repeat runs; verify binaries below.
-              Write-Warning "$($pkg.Name) WinGet exit code: $exit. Checking installed binaries before deciding success."
+          function Invoke-InstallerDownload([string]$Url, [string]$Path) {
+            Write-Host "[DOWNLOAD] $Url"
+            Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing
+            if (-not (Test-Path $Path) -or (Get-Item $Path).Length -lt 1MB) {
+              throw "Download missing or unexpectedly small: $Path"
             }
-            $found = $false
-            $searchRoots = @("$env:ProgramFiles", "$env:ProgramFiles\HandBrake", "$env:ProgramFiles\MKVToolNix", "$env:LOCALAPPDATA\Programs")
-            foreach ($root in $searchRoots) {
-              foreach ($exe in $pkg.Verify) {
-                if (Test-Path (Join-Path $root $exe)) { $found = $true }
+          }
+          function Find-InstalledExe([string[]]$Names) {
+            $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, "$env:LOCALAPPDATA\Programs") | Where-Object { $_ -and (Test-Path $_) }
+            foreach ($root in $roots) {
+              foreach ($name in $Names) {
+                $found = Get-ChildItem -LiteralPath $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($found) { return $found.FullName }
               }
             }
-            if (-not $found) {
-              $whereNames = if ($pkg.Name -eq 'HandBrake') { @('HandBrake.exe','HandBrakeCLI.exe') } else { @('mkvtoolnix-gui.exe','mkvmerge.exe') }
-              foreach ($name in $whereNames) { if (Get-Command $name -ErrorAction SilentlyContinue) { $found = $true } }
-            }
-            if (-not $found) { throw "$($pkg.Name) installation could not be verified. WinGet exit code: $exit. See $log" }
-            $results[$pkg.Name] = 'SUCCESS'
-            Write-Host "[SUCCESS] $($pkg.Name) installed and executable found."
+            return $null
           }
 
-          # DCP-o-matic is distributed from its own site. The official manual documents
-          # the installer wizard but does not document a supported unattended switch.
-          # Attempt common quiet switches, then verify installation; if the installer
-          # requires interaction, fail explicitly instead of claiming success.
-          Write-Host '[START] Download DCP-o-matic from its official website'
-          $page = Invoke-WebRequest -Uri 'https://dcpomatic.com/' -UseBasicParsing
-          $hrefs = [regex]::Matches($page.Content, '(?i)href=["'']([^"'']+\.exe(?:\?[^"'']*)?)["'']') | ForEach-Object { $_.Groups[1].Value }
-          $downloadUrl = $hrefs | Where-Object { $_ -match '(?i)dcp|windows|win' } | Select-Object -First 1
-          if (-not $downloadUrl) { throw 'Could not identify the official Windows DCP-o-matic installer link on dcpomatic.com. No third-party download will be used.' }
-          if ($downloadUrl -notmatch '^https?://') { $downloadUrl = [uri]::new([uri]'https://dcpomatic.com/', $downloadUrl).AbsoluteUri }
-          $dcpInstaller = Join-Path $env:DOWNLOADS_DIR 'DCP-o-matic-setup.exe'
-          Invoke-WebRequest -Uri $downloadUrl -OutFile $dcpInstaller -UseBasicParsing
-          if (-not (Test-Path $dcpInstaller) -or (Get-Item $dcpInstaller).Length -lt 5MB) { throw 'DCP-o-matic installer download is missing or unexpectedly small.' }
-          Write-Host "Downloaded official DCP-o-matic installer: $downloadUrl"
-          $dcpProc = Start-Process -FilePath $dcpInstaller -ArgumentList '/S' -Wait -PassThru
-          Write-Host "DCP-o-matic installer exit code: $($dcpProc.ExitCode)"
-          Start-Sleep -Seconds 5
-          $dcpExe = Get-ChildItem "$env:ProgramFiles\DCP-o-matic", "${env:ProgramFiles(x86)}\DCP-o-matic" -Filter 'dcpomatic.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $dcpExe) {
-            $dcpExe = Get-ChildItem "$env:ProgramFiles", "${env:ProgramFiles(x86)}" -Filter 'dcpomatic*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          }
-          if (-not $dcpExe) { throw 'DCP-o-matic was downloaded, but silent installation could not be verified. Its official manual documents a click-through installer wizard, not a supported silent switch; it may require manual installation.' }
-          $results['DCP-o-matic'] = 'SUCCESS'
-          Write-Host "[SUCCESS] DCP-o-matic executable verified: $($dcpExe.FullName)"
+          # HandBrake: official Windows x64 installer; NSIS /S switch.
+          try {
+            $hbPage = Invoke-WebRequest -Uri 'https://handbrake.fr/downloads.php' -UseBasicParsing
+            $hbUrl = [regex]::Match($hbPage.Content, 'https://[^"''\s>]+HandBrake-[^"''\s>]+Win_GUI\.exe').Value
+            if (-not $hbUrl) { throw 'Could not find the official HandBrake Windows installer link.' }
+            $hbInstaller = Join-Path $env:DOWNLOADS_DIR 'HandBrake-setup.exe'
+            Invoke-InstallerDownload $hbUrl $hbInstaller
+            $p = Start-Process -FilePath $hbInstaller -ArgumentList '/S' -Wait -PassThru
+            Write-Host "[PROCESS] HandBrake installer exit code: $($p.ExitCode)"
+            Start-Sleep -Seconds 3
+            $exe = Find-InstalledExe @('HandBrake.exe','HandBrakeCLI.exe')
+            if (-not $exe) { throw "HandBrake executable not found after installer exit $($p.ExitCode)." }
+            $status['HandBrake'] = 'SUCCESS'
+            Write-Host "[SUCCESS] HandBrake installed: $exe"
+          } catch { $status['HandBrake'] = 'FAILED'; Write-Error "[FAILED] HandBrake: $($_.Exception.Message)"; throw }
 
-          foreach ($entry in $results.GetEnumerator()) { Write-Host "[APP STATUS] $($entry.Key): $($entry.Value)" }
+          # MKVToolNix: official vendor download page; NSIS /S switch.
+          try {
+            $mkvPage = Invoke-WebRequest -Uri 'https://mkvtoolnix.download/downloads.html' -UseBasicParsing
+            $mkvUrl = [regex]::Match($mkvPage.Content, 'https://[^"''\s>]*mkvtoolnix-64-bit-[^"''\s>]*-setup\.exe').Value
+            if (-not $mkvUrl) { throw 'Could not find the official 64-bit MKVToolNix installer link.' }
+            $mkvInstaller = Join-Path $env:DOWNLOADS_DIR 'MKVToolNix-setup.exe'
+            Invoke-InstallerDownload $mkvUrl $mkvInstaller
+            $p = Start-Process -FilePath $mkvInstaller -ArgumentList '/S' -Wait -PassThru
+            Write-Host "[PROCESS] MKVToolNix installer exit code: $($p.ExitCode)"
+            Start-Sleep -Seconds 3
+            $exe = Find-InstalledExe @('mkvtoolnix-gui.exe','mkvmerge.exe')
+            if (-not $exe) { throw "MKVToolNix executable not found after installer exit $($p.ExitCode)." }
+            $status['MKVToolNix'] = 'SUCCESS'
+            Write-Host "[SUCCESS] MKVToolNix installed: $exe"
+          } catch { $status['MKVToolNix'] = 'FAILED'; Write-Error "[FAILED] MKVToolNix: $($_.Exception.Message)"; throw }
+
+          # DCP-o-matic: official 64-bit download page. Try its NSIS unattended switch;
+          # if this release requires its documented wizard, report that honestly.
+          try {
+            $dcpPage = Invoke-WebRequest -Uri 'https://dcpomatic.com/download.php' -UseBasicParsing
+            $dcpHref = [regex]::Match($dcpPage.Content, 'href="([^"]*dl\?id=windows-64[^"]*)"').Groups[1].Value
+            if (-not $dcpHref) { throw 'Could not locate the official DCP-o-matic 64-bit download page.' }
+            $dcpPageUrl = [uri]::new([uri]'https://dcpomatic.com/', $dcpHref).AbsoluteUri
+            $dcpInstallerUrl = $dcpPageUrl + '&paid=0'
+            $dcpDownloadPage = Invoke-WebRequest -Uri $dcpInstallerUrl -UseBasicParsing
+            $dcpLink = [regex]::Match($dcpDownloadPage.Content, 'href="([^"]+\.exe[^"]*)"').Groups[1].Value
+            if (-not $dcpLink) { throw 'Official DCP-o-matic download page did not expose a direct EXE link to the runner.' }
+            $dcpUrl = [uri]::new([uri]$dcpInstallerUrl, $dcpLink).AbsoluteUri
+            $dcpInstaller = Join-Path $env:DOWNLOADS_DIR 'DCP-o-matic-setup.exe'
+            Invoke-InstallerDownload $dcpUrl $dcpInstaller
+            $p = Start-Process -FilePath $dcpInstaller -ArgumentList '/S' -Wait -PassThru
+            Write-Host "[PROCESS] DCP-o-matic installer exit code: $($p.ExitCode)"
+            Start-Sleep -Seconds 5
+            $exe = Find-InstalledExe @('dcpomatic.exe')
+            if (-not $exe) { throw "DCP-o-matic installer ran (exit $($p.ExitCode)) but dcpomatic.exe was not found. The official manual documents a click-through wizard; this installer may not support /S." }
+            $status['DCP-o-matic'] = 'SUCCESS'
+            Write-Host "[SUCCESS] DCP-o-matic installed: $exe"
+          } catch { $status['DCP-o-matic'] = 'FAILED'; Write-Error "[FAILED] DCP-o-matic: $($_.Exception.Message)"; throw }
+
+          foreach ($entry in $status.GetEnumerator()) { Write-Host "[APP STATUS] $($entry.Key): $($entry.Value)" }
           @"
           ## Media application installation
-          $(($results.GetEnumerator() | ForEach-Object { "- **$($_.Key):** $($_.Value)" }) -join "`n")
+          $(($status.GetEnumerator() | ForEach-Object { "- **$($_.Key):** $($_.Value)" }) -join "`n")
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          Write-Host '[SUCCESS] All three media applications passed installation verification.'
+          Write-Host '[SUCCESS] All three media applications installed and verified.'
 
       - name: Clean optional game launchers and temporary clutter
         id: cleanup
