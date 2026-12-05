@@ -261,6 +261,87 @@ jobs:
             Write-Host '[SUCCESS] ZIP downloaded, validated and extracted.'
           }
 
+      - name: Install HandBrake, MKVToolNix and DCP-o-matic
+        id: media_apps
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Install and verify required media applications'
+          $logDir = Join-Path $env:TOOLS_DIR 'InstallLogs'
+          New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+          $results = [ordered]@{}
+
+          # Locate WinGet. GitHub's Windows Server 2022 image normally includes it;
+          # fail clearly rather than silently reporting an installation that did not happen.
+          $winget = (Get-Command winget.exe -ErrorAction SilentlyContinue).Source
+          if (-not $winget) {
+            $candidate = Get-ChildItem "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if ($candidate) { $winget = $candidate.FullName }
+          }
+          if (-not $winget) { throw 'WinGet is not available on this Windows Server 2022 image. Cannot safely install HandBrake and MKVToolNix via the verified package manifests.' }
+
+          $packages = @(
+            @{ Name='HandBrake'; Id='HandBrake.HandBrake'; Verify=@('HandBrake.exe') },
+            @{ Name='MKVToolNix'; Id='MoritzBunkus.MKVToolNix'; Verify=@('mkvtoolnix-gui.exe','mkvmerge.exe') }
+          )
+          foreach ($pkg in $packages) {
+            Write-Host "[START] Installing $($pkg.Name) ($($pkg.Id))"
+            $log = Join-Path $logDir ($pkg.Name.Replace(' ','_') + '.log')
+            & $winget install --id $pkg.Id --exact --source winget --architecture x64 --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --log $log
+            $exit = $LASTEXITCODE
+            if ($exit -notin @(0, -1978335189)) {
+              # WinGet can return a package-already-installed result on repeat runs; verify binaries below.
+              Write-Warning "$($pkg.Name) WinGet exit code: $exit. Checking installed binaries before deciding success."
+            }
+            $found = $false
+            $searchRoots = @("$env:ProgramFiles", "$env:ProgramFiles\HandBrake", "$env:ProgramFiles\MKVToolNix", "$env:LOCALAPPDATA\Programs")
+            foreach ($root in $searchRoots) {
+              foreach ($exe in $pkg.Verify) {
+                if (Test-Path (Join-Path $root $exe)) { $found = $true }
+              }
+            }
+            if (-not $found) {
+              $whereNames = if ($pkg.Name -eq 'HandBrake') { @('HandBrake.exe','HandBrakeCLI.exe') } else { @('mkvtoolnix-gui.exe','mkvmerge.exe') }
+              foreach ($name in $whereNames) { if (Get-Command $name -ErrorAction SilentlyContinue) { $found = $true } }
+            }
+            if (-not $found) { throw "$($pkg.Name) installation could not be verified. WinGet exit code: $exit. See $log" }
+            $results[$pkg.Name] = 'SUCCESS'
+            Write-Host "[SUCCESS] $($pkg.Name) installed and executable found."
+          }
+
+          # DCP-o-matic is distributed from its own site. The official manual documents
+          # the installer wizard but does not document a supported unattended switch.
+          # Attempt common quiet switches, then verify installation; if the installer
+          # requires interaction, fail explicitly instead of claiming success.
+          Write-Host '[START] Download DCP-o-matic from its official website'
+          $page = Invoke-WebRequest -Uri 'https://dcpomatic.com/' -UseBasicParsing
+          $hrefs = [regex]::Matches($page.Content, '(?i)href=["'']([^"'']+\.exe(?:\?[^"'']*)?)["'']') | ForEach-Object { $_.Groups[1].Value }
+          $downloadUrl = $hrefs | Where-Object { $_ -match '(?i)dcp|windows|win' } | Select-Object -First 1
+          if (-not $downloadUrl) { throw 'Could not identify the official Windows DCP-o-matic installer link on dcpomatic.com. No third-party download will be used.' }
+          if ($downloadUrl -notmatch '^https?://') { $downloadUrl = [uri]::new([uri]'https://dcpomatic.com/', $downloadUrl).AbsoluteUri }
+          $dcpInstaller = Join-Path $env:DOWNLOADS_DIR 'DCP-o-matic-setup.exe'
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $dcpInstaller -UseBasicParsing
+          if (-not (Test-Path $dcpInstaller) -or (Get-Item $dcpInstaller).Length -lt 5MB) { throw 'DCP-o-matic installer download is missing or unexpectedly small.' }
+          Write-Host "Downloaded official DCP-o-matic installer: $downloadUrl"
+          $dcpProc = Start-Process -FilePath $dcpInstaller -ArgumentList '/S' -Wait -PassThru
+          Write-Host "DCP-o-matic installer exit code: $($dcpProc.ExitCode)"
+          Start-Sleep -Seconds 5
+          $dcpExe = Get-ChildItem "$env:ProgramFiles\DCP-o-matic", "${env:ProgramFiles(x86)}\DCP-o-matic" -Filter 'dcpomatic.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $dcpExe) {
+            $dcpExe = Get-ChildItem "$env:ProgramFiles", "${env:ProgramFiles(x86)}" -Filter 'dcpomatic*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $dcpExe) { throw 'DCP-o-matic was downloaded, but silent installation could not be verified. Its official manual documents a click-through installer wizard, not a supported silent switch; it may require manual installation.' }
+          $results['DCP-o-matic'] = 'SUCCESS'
+          Write-Host "[SUCCESS] DCP-o-matic executable verified: $($dcpExe.FullName)"
+
+          foreach ($entry in $results.GetEnumerator()) { Write-Host "[APP STATUS] $($entry.Key): $($entry.Value)" }
+          @"
+          ## Media application installation
+          $(($results.GetEnumerator() | ForEach-Object { "- **$($_.Key):** $($_.Value)" }) -join "`n")
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host '[SUCCESS] All three media applications passed installation verification.'
+
       - name: Clean optional game launchers and temporary clutter
         id: cleanup
         shell: pwsh
@@ -447,6 +528,7 @@ jobs:
           RDP_VERIFY_OUTCOME: ${{ steps.rdp_verify.outcome }}
           RDP_DETAILS_OUTCOME: ${{ steps.rdp_details.outcome }}
           MAINTAIN_OUTCOME: ${{ steps.maintain.outcome }}
+          MEDIA_APPS_OUTCOME: ${{ steps.media_apps.outcome }}
         run: |
           Write-Host '================ FINAL PROCESS STATUS ================'
           $statuses = [ordered]@{
@@ -458,6 +540,7 @@ jobs:
             'Install Tailscale' = $env:TAILSCALE_INSTALL_OUTCOME
             'Connect to Tailscale' = $env:TAILSCALE_CONNECT_OUTCOME
             'Download/extract essentials ZIP' = $env:ESSENTIALS_OUTCOME
+            'Install HandBrake, MKVToolNix and DCP-o-matic' = $env:MEDIA_APPS_OUTCOME
             'Remove Unity Hub/Epic if present and clean temporary files' = $env:CLEANUP_OUTCOME
             'Verify RDP listener' = $env:RDP_VERIFY_OUTCOME
             'Publish RDP details' = $env:RDP_DETAILS_OUTCOME
