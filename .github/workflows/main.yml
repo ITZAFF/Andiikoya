@@ -289,20 +289,40 @@ jobs:
             return $null
           }
 
-          # HandBrake: official Windows x64 installer; NSIS /S switch.
+          # HandBrake: resolve the official x64 Windows asset through the project's
+          # GitHub Releases API. This avoids scraping downloads.php, whose HTML layout changes.
           try {
-            $hbPage = Invoke-WebRequest -Uri 'https://handbrake.fr/downloads.php' -UseBasicParsing
-            $hbUrl = [regex]::Match($hbPage.Content, 'https://[^"''\s>]+HandBrake-[^"''\s>]+Win_GUI\.exe').Value
-            if (-not $hbUrl) { throw 'Could not find the official HandBrake Windows installer link.' }
-            $hbInstaller = Join-Path $env:DOWNLOADS_DIR 'HandBrake-setup.exe'
-            Invoke-InstallerDownload $hbUrl $hbInstaller
-            $p = Start-Process -FilePath $hbInstaller -ArgumentList '/S' -Wait -PassThru
+            Write-Host '[PROCESS] Query official HandBrake GitHub Releases API.'
+            $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/HandBrake/HandBrake/releases/latest' -Headers @{ 'User-Agent'='AF-RDP-Workflow'; 'Accept'='application/vnd.github+json' } -TimeoutSec 60
+            $hbAsset = $release.assets | Where-Object { $_.name -match '^HandBrake-[0-9.]+-x86_64-Win_GUI\.exe$' } | Select-Object -First 1
+            if (-not $hbAsset -or -not $hbAsset.browser_download_url) {
+              $available = ($release.assets | Where-Object { $_.name -match 'x86_64-Win_GUI' } | Select-Object -ExpandProperty name) -join ', '
+              throw "Official latest release has no x64 Windows GUI installer asset. Matching assets: $available"
+            }
+            Write-Host "[INFO] HandBrake release: $($release.tag_name); asset: $($hbAsset.name)"
+            $hbInstaller = Join-Path $env:DOWNLOADS_DIR $hbAsset.name
+            Invoke-InstallerDownload $hbAsset.browser_download_url $hbInstaller
+
+            # Current HandBrake Windows builds require the .NET Desktop Runtime.
+            $desktopRuntime = (& dotnet --list-runtimes 2>$null | Select-String '^Microsoft\.WindowsDesktop\.App 10\.')
+            if (-not $desktopRuntime) {
+              Write-Host '[PROCESS] Install Microsoft .NET 10 Windows Desktop Runtime prerequisite.'
+              $runtimeInstaller = Join-Path $env:DOWNLOADS_DIR 'windowsdesktop-runtime-10-win-x64.exe'
+              Invoke-InstallerDownload 'https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe' $runtimeInstaller
+              $runtimeProc = Start-Process -FilePath $runtimeInstaller -ArgumentList @('/install','/quiet','/norestart') -Wait -PassThru
+              Write-Host "[PROCESS] .NET Desktop Runtime installer exit code: $($runtimeProc.ExitCode)"
+              if ($runtimeProc.ExitCode -notin @(0,3010)) { throw ".NET Desktop Runtime installation failed with exit code $($runtimeProc.ExitCode)." }
+            } else { Write-Host '[INFO] .NET 10 Windows Desktop Runtime already present.' }
+
+            Write-Host '[PROCESS] Run HandBrake installer unattended.'
+            $p = Start-Process -FilePath $hbInstaller -ArgumentList @('/S') -Wait -PassThru
             Write-Host "[PROCESS] HandBrake installer exit code: $($p.ExitCode)"
-            Start-Sleep -Seconds 3
+            if ($p.ExitCode -notin @(0,3010)) { throw "HandBrake installer returned exit code $($p.ExitCode)." }
+            Start-Sleep -Seconds 5
             $exe = Find-InstalledExe @('HandBrake.exe','HandBrakeCLI.exe')
-            if (-not $exe) { throw "HandBrake executable not found after installer exit $($p.ExitCode)." }
+            if (-not $exe) { throw "HandBrake installer completed (exit $($p.ExitCode)) but executable verification failed." }
             $status['HandBrake'] = 'SUCCESS'
-            Write-Host "[SUCCESS] HandBrake installed: $exe"
+            Write-Host "[SUCCESS] HandBrake installed and verified: $exe"
           } catch { $status['HandBrake'] = 'FAILED'; Write-Error "[FAILED] HandBrake: $($_.Exception.Message)"; throw }
 
           # MKVToolNix: official vendor download page; NSIS /S switch.
