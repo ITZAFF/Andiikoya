@@ -323,7 +323,7 @@ jobs:
             if (-not $exe) { throw "HandBrake installer completed (exit $($p.ExitCode)) but executable verification failed." }
             $status['HandBrake'] = 'SUCCESS'
             Write-Host "[SUCCESS] HandBrake installed and verified: $exe"
-          } catch { $status['HandBrake'] = 'FAILED'; Write-Error "[FAILED] HandBrake: $($_.Exception.Message)"; throw }
+          } catch { $status['HandBrake'] = 'FAILED'; Write-Error "[FAILED] HandBrake: $($_.Exception.Message)"; }
 
           # MKVToolNix: its GitHub repository is a source/mirror repository and
           # explicitly does NOT publish Windows installer binaries. Resolve the
@@ -350,30 +350,77 @@ jobs:
             if (-not $exe) { throw "MKVToolNix installer completed (exit $($p.ExitCode)) but executable verification failed." }
             $status['MKVToolNix'] = 'SUCCESS'
             Write-Host "[SUCCESS] MKVToolNix installed and verified: $exe"
-          } catch { $status['MKVToolNix'] = 'FAILED'; Write-Error "[FAILED] MKVToolNix: $($_.Exception.Message)"; throw }
+          } catch { $status['MKVToolNix'] = 'FAILED'; Write-Error "[FAILED] MKVToolNix: $($_.Exception.Message)"; }
 
-          # DCP-o-matic: official 64-bit download page. Try its NSIS unattended switch;
-          # if this release requires its documented wizard, report that honestly.
+          # DCP-o-matic: use the official Windows x64 download route. The
+          # project's GitHub mirror contains source code, not Windows installer
+          # release assets; do not substitute an untrusted third-party binary.
           try {
-            $dcpPage = Invoke-WebRequest -Uri 'https://dcpomatic.com/download.php' -UseBasicParsing
-            $dcpHref = [regex]::Match($dcpPage.Content, 'href="([^"]*dl\?id=windows-64[^"]*)"').Groups[1].Value
-            if (-not $dcpHref) { throw 'Could not locate the official DCP-o-matic 64-bit download page.' }
-            $dcpPageUrl = [uri]::new([uri]'https://dcpomatic.com/', $dcpHref).AbsoluteUri
-            $dcpInstallerUrl = $dcpPageUrl + '&paid=0'
-            $dcpDownloadPage = Invoke-WebRequest -Uri $dcpInstallerUrl -UseBasicParsing
-            $dcpLink = [regex]::Match($dcpDownloadPage.Content, 'href="([^"]+\.exe[^"]*)"').Groups[1].Value
-            if (-not $dcpLink) { throw 'Official DCP-o-matic download page did not expose a direct EXE link to the runner.' }
-            $dcpUrl = [uri]::new([uri]$dcpInstallerUrl, $dcpLink).AbsoluteUri
+            Write-Host '[PROCESS] Resolve latest official DCP-o-matic Windows x64 installer.'
+            $dcpPage = Invoke-WebRequest -Uri 'https://dcpomatic.com/download.php' -UseBasicParsing -Headers @{ 'User-Agent'='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'; 'Accept'='text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' } -TimeoutSec 60
+            $versionMatch = [regex]::Match($dcpPage.Content, 'Stable release:\s*</?[^>]*>\s*([0-9]+\.[0-9]+\.[0-9]+)|Stable release:\s*([0-9]+\.[0-9]+\.[0-9]+)')
+            $dcpVersion = if ($versionMatch.Groups[1].Success) { $versionMatch.Groups[1].Value } elseif ($versionMatch.Groups[2].Success) { $versionMatch.Groups[2].Value } else { $null }
+            if (-not $dcpVersion) { throw 'Could not determine DCP-o-matic stable version from official download page.' }
+            $dcpLanding = "https://dcpomatic.com/dl?id=windows-64&paid=0&version=$dcpVersion"
+            $headers = @{
+              'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
+              'Accept' = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+              'Referer' = 'https://dcpomatic.com/download.php'
+            }
+            Write-Host "[INFO] DCP-o-matic version: $dcpVersion"
+            Write-Host "[DOWNLOAD] Official download landing page: $dcpLanding"
+            $landing = Invoke-WebRequest -Uri $dcpLanding -UseBasicParsing -Headers $headers -MaximumRedirection 10 -TimeoutSec 90
+            $hrefs = [regex]::Matches($landing.Content, '(?i)href=["'']([^"'']+)["'']') | ForEach-Object { $_.Groups[1].Value }
+            $dcpLink = $hrefs | Where-Object { $_ -match '(?i)\.exe(?:\?|$)' } | Select-Object -First 1
+            if (-not $dcpLink) {
+              # Some releases return the installer as a redirect rather than an HTML link.
+              $dcpLink = $landing.BaseResponse.ResponseUri.AbsoluteUri
+              if ($dcpLink -notmatch '(?i)\.exe(?:\?|$)') { $dcpLink = $null }
+            }
+            if (-not $dcpLink) { throw "Official DCP-o-matic download page did not expose a direct installer URL. The source repository on GitHub does not publish Windows installer binaries. Manual download: $dcpLanding" }
+            $dcpUrl = [uri]::new([uri]$dcpLanding, $dcpLink).AbsoluteUri
             $dcpInstaller = Join-Path $env:DOWNLOADS_DIR 'DCP-o-matic-setup.exe'
-            Invoke-InstallerDownload $dcpUrl $dcpInstaller
-            $p = Start-Process -FilePath $dcpInstaller -ArgumentList '/S' -Wait -PassThru
+            $downloaded = $false
+            for ($attempt = 1; $attempt -le 3 -and -not $downloaded; $attempt++) {
+              try {
+                Write-Host "[PROCESS] Download DCP-o-matic installer attempt $attempt/3."
+                Invoke-WebRequest -Uri $dcpUrl -OutFile $dcpInstaller -UseBasicParsing -Headers $headers -MaximumRedirection 10 -TimeoutSec 180
+                if ((Test-Path $dcpInstaller) -and (Get-Item $dcpInstaller).Length -gt 10MB) { $downloaded = $true }
+                else { throw 'Downloaded file is missing or smaller than 10 MB; it may be an HTML error page.' }
+              } catch {
+                Write-Warning "DCP-o-matic download attempt $attempt failed: $($_.Exception.Message)"
+                Remove-Item $dcpInstaller -Force -ErrorAction SilentlyContinue
+                if ($attempt -lt 3) { Start-Sleep -Seconds (5 * $attempt) }
+              }
+            }
+            if (-not $downloaded) { throw "DCP-o-matic official host refused or failed the installer download (HTTP 403 or other download error). GitHub mirror has source only, not a Windows installer. Open $dcpLanding in the RDP browser to download manually; no third-party executable was used." }
+            Write-Host '[PROCESS] Run DCP-o-matic installer unattended; try common Inno Setup and NSIS quiet switches.'
+            $p = Start-Process -FilePath $dcpInstaller -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
             Write-Host "[PROCESS] DCP-o-matic installer exit code: $($p.ExitCode)"
-            Start-Sleep -Seconds 5
+            if ($p.ExitCode -notin @(0,3010)) {
+              Write-Warning "Inno-style silent switch returned $($p.ExitCode); retrying NSIS /S."
+              $p = Start-Process -FilePath $dcpInstaller -ArgumentList @('/S') -Wait -PassThru
+              Write-Host "[PROCESS] DCP-o-matic NSIS retry exit code: $($p.ExitCode)"
+            }
+            if ($p.ExitCode -notin @(0,3010)) { throw "DCP-o-matic installer returned exit code $($p.ExitCode)." }
+            Start-Sleep -Seconds 8
             $exe = Find-InstalledExe @('dcpomatic.exe')
-            if (-not $exe) { throw "DCP-o-matic installer ran (exit $($p.ExitCode)) but dcpomatic.exe was not found. The official manual documents a click-through wizard; this installer may not support /S." }
+            if (-not $exe) { throw 'DCP-o-matic installer completed but dcpomatic.exe verification failed. The vendor documents a click-through installer; unattended switches may not be supported.' }
             $status['DCP-o-matic'] = 'SUCCESS'
-            Write-Host "[SUCCESS] DCP-o-matic installed: $exe"
-          } catch { $status['DCP-o-matic'] = 'FAILED'; Write-Error "[FAILED] DCP-o-matic: $($_.Exception.Message)"; throw }
+            Write-Host "[SUCCESS] DCP-o-matic installed and verified: $exe"
+          } catch { $status['DCP-o-matic'] = 'FAILED'; Write-Error "[FAILED] DCP-o-matic: $($_.Exception.Message)"; }
+
+          foreach ($entry in $status.GetEnumerator()) { Write-Host "[APP STATUS] $($entry.Key): $($entry.Value)" }
+          $failedApps = @($status.GetEnumerator() | Where-Object { $_.Value -ne 'SUCCESS' })
+          @"
+          ## Media application installation
+          $(($status.GetEnumerator() | ForEach-Object { "- **$($_.Key):** $($_.Value)" }) -join "`n")
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if ($failedApps.Count -gt 0) {
+            Write-Warning "One or more media applications failed: $(($failedApps | ForEach-Object { $_.Key }) -join ', '). Remaining workflow steps will continue so RDP remains available."
+          } else {
+            Write-Host '[SUCCESS] All three media applications installed and verified.'
+          }
 
           foreach ($entry in $status.GetEnumerator()) { Write-Host "[APP STATUS] $($entry.Key): $($entry.Value)" }
           @"
@@ -387,7 +434,30 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          Write-Host '[START] Remove Unity Hub and Epic Games Launcher if present'
+          Write-Host '[START] Remove unnecessary consumer apps and game launchers; preserve Windows and GitHub runner components.'
+          # Remove selected preinstalled consumer Appx packages only. Do not remove
+          # Store frameworks, WebView2, .NET, VC runtimes, Terminal, or runner services.
+          $appxPatterns = @(
+            '*Microsoft.XboxApp*', '*Microsoft.XboxGamingOverlay*', '*Microsoft.Xbox.TCUI*',
+            '*Microsoft.XboxGameOverlay*', '*Microsoft.GamingApp*', '*Microsoft.MicrosoftSolitaireCollection*',
+            '*Microsoft.BingNews*', '*Microsoft.BingWeather*', '*Microsoft.GetHelp*',
+            '*Microsoft.Getstarted*', '*Microsoft.People*', '*Microsoft.WindowsFeedbackHub*',
+            '*Microsoft.YourPhone*', '*Microsoft.ZuneMusic*', '*Microsoft.ZuneVideo*',
+            '*Clipchamp.Clipchamp*', '*MicrosoftTeams*', '*MSTeams*', '*Microsoft.SkypeApp*'
+          )
+          foreach ($pattern in $appxPatterns) {
+            try {
+              Get-AppxPackage -AllUsers -Name $pattern -ErrorAction SilentlyContinue | ForEach-Object {
+                Write-Host "[PROCESS] Remove Appx package $($_.Name)"
+                Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction Stop
+                Write-Host "[SUCCESS] Removed Appx package $($_.Name)"
+              }
+              Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like $pattern.Trim('*') -or $_.PackageName -like $pattern } | ForEach-Object {
+                Write-Host "[PROCESS] Remove provisioned package $($_.DisplayName)"
+                Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction Stop | Out-Null
+              }
+            } catch { Write-Warning "Optional Appx cleanup for pattern $pattern: $($_.Exception.Message)" }
+          }
           $targets = @('Unity Hub', 'Epic Games Launcher')
           $uninstallKeys = @(
             'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -416,7 +486,7 @@ jobs:
               } catch { Write-Warning "Could not uninstall $($entry.DisplayName): $($_.Exception.Message)" }
             }
           }
-          Write-Host '[SUCCESS] Optional launcher cleanup pass completed. Windows system components, temporary runner files and GitHub runner dependencies were preserved.'
+          Write-Host '[SUCCESS] Optional app cleanup pass completed. Windows system components, temporary runner files and GitHub runner dependencies were preserved.'
 
       - name: Verify RDP listener
         id: rdp_verify
@@ -581,7 +651,7 @@ jobs:
             'Connect to Tailscale' = $env:TAILSCALE_CONNECT_OUTCOME
             'Download/extract essentials ZIP' = $env:ESSENTIALS_OUTCOME
             'Install HandBrake, MKVToolNix and DCP-o-matic' = $env:MEDIA_APPS_OUTCOME
-            'Remove Unity Hub/Epic if present and clean temporary files' = $env:CLEANUP_OUTCOME
+            'Remove optional consumer apps/game launchers' = $env:CLEANUP_OUTCOME
             'Verify RDP listener' = $env:RDP_VERIFY_OUTCOME
             'Publish RDP details' = $env:RDP_DETAILS_OUTCOME
             'Maintain RDP/Gofile uploads' = $env:MAINTAIN_OUTCOME
