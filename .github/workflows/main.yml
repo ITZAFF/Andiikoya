@@ -163,7 +163,8 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) { Write-Warning 'TAILSCALE_AUTH_KEY is not available to this job; interactive browser login will be used.' }
           Write-Host '[START] Install Tailscale'
           $installer = Join-Path $env:TEMP 'tailscale-setup.msi'
-          Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $installer
+          $downloadLog = & curl.exe -fL --retry 2 --connect-timeout 20 --max-time 300 -sS -o $installer 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "Tailscale download failed (curl exit $LASTEXITCODE): $downloadLog" }
           $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$installer`"", '/qn', '/norestart') -Wait -PassThru
           Remove-Item $installer -Force -ErrorAction SilentlyContinue
           if ($process.ExitCode -notin @(0, 3010)) { throw "Tailscale installer failed: $($process.ExitCode)" }
@@ -248,7 +249,8 @@ jobs:
             $zipPath = Join-Path $toolsDir 'Essentials.zip'
             $extractDir = Join-Path $toolsDir 'Extracted'
             New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
-            Invoke-WebRequest -Uri $env:ESSENTIALS_ZIP_URL -OutFile $zipPath
+            $curlOutput = & curl.exe -fL --retry 2 --connect-timeout 20 --max-time 900 -sS -o $zipPath $env:ESSENTIALS_ZIP_URL 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Essentials ZIP download failed (curl exit $LASTEXITCODE): $curlOutput" }
             if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -lt 100) { throw 'ZIP download failed or returned an invalid/empty file.' }
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
@@ -261,7 +263,7 @@ jobs:
             Write-Host '[SUCCESS] ZIP downloaded, validated and extracted.'
           }
 
-      - name: Install HandBrake, MKVToolNix and DCP-o-matic (without WinGet)
+      - name: Install HandBrake and MKVToolNix (without WinGet)
         id: media_apps
         shell: pwsh
         run: |
@@ -273,18 +275,22 @@ jobs:
 
           function Invoke-InstallerDownload([string]$Url, [string]$Path) {
             Write-Host "[DOWNLOAD] $Url"
-            Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing
+            $output = & curl.exe -fL --retry 2 --connect-timeout 20 --max-time 600 -sS -o $Path $Url 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "curl download failed (exit $LASTEXITCODE): $output" }
             if (-not (Test-Path $Path) -or (Get-Item $Path).Length -lt 1MB) {
               throw "Download missing or unexpectedly small: $Path"
             }
           }
           function Find-InstalledExe([string[]]$Names) {
-            $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, "$env:LOCALAPPDATA\Programs") | Where-Object { $_ -and (Test-Path $_) }
-            foreach ($root in $roots) {
-              foreach ($name in $Names) {
-                $found = Get-ChildItem -LiteralPath $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($found) { return $found.FullName }
-              }
+            # Check common install paths only; recursive Program Files scans are slow.
+            $candidates = @(
+              "$env:ProgramFiles\HandBrake\HandBrake.exe", "$env:ProgramFiles\HandBrake\HandBrakeCLI.exe",
+              "$env:ProgramFiles\MKVToolNix\mkvtoolnix-gui.exe", "$env:ProgramFiles\MKVToolNix\mkvmerge.exe",
+            )
+            foreach ($candidate in $candidates) { if (Test-Path -LiteralPath $candidate) { return $candidate } }
+            foreach ($name in $Names) {
+              $cmd = Get-Command $name -ErrorAction SilentlyContinue
+              if ($cmd) { return $cmd.Source }
             }
             return $null
           }
@@ -318,7 +324,6 @@ jobs:
             $p = Start-Process -FilePath $hbInstaller -ArgumentList @('/S') -Wait -PassThru
             Write-Host "[PROCESS] HandBrake installer exit code: $($p.ExitCode)"
             if ($p.ExitCode -notin @(0,3010)) { throw "HandBrake installer returned exit code $($p.ExitCode)." }
-            Start-Sleep -Seconds 5
             $exe = Find-InstalledExe @('HandBrake.exe','HandBrakeCLI.exe')
             if (-not $exe) { throw "HandBrake installer completed (exit $($p.ExitCode)) but executable verification failed." }
             $status['HandBrake'] = 'SUCCESS'
@@ -345,66 +350,12 @@ jobs:
             $p = Start-Process -FilePath $mkvInstaller -ArgumentList '/S' -Wait -PassThru
             Write-Host "[PROCESS] MKVToolNix installer exit code: $($p.ExitCode)"
             if ($p.ExitCode -notin @(0,3010)) { throw "MKVToolNix installer returned exit code $($p.ExitCode)." }
-            Start-Sleep -Seconds 5
             $exe = Find-InstalledExe @('mkvtoolnix-gui.exe','mkvmerge.exe')
             if (-not $exe) { throw "MKVToolNix installer completed (exit $($p.ExitCode)) but executable verification failed." }
             $status['MKVToolNix'] = 'SUCCESS'
             Write-Host "[SUCCESS] MKVToolNix installed and verified: $exe"
           } catch { $status['MKVToolNix'] = 'FAILED'; Write-Error "[FAILED] MKVToolNix: $($_.Exception.Message)"; }
 
-          # DCP-o-matic: use the exact official download URL supplied by the user.
-          # The /dl endpoint redirects to the installer; do not scrape HTML for an .exe link.
-          try {
-            $dcpVersion = '2.18.52'
-            $dcpUrl = 'https://dcpomatic.com/dl?id=windows-64&version=2.18.52'
-            $dcpInstaller = Join-Path $env:DOWNLOADS_DIR 'DCP-o-matic-2.18.52-windows-x64.exe'
-            Write-Host "[INFO] DCP-o-matic version pinned to $dcpVersion (official Windows x64 endpoint)."
-            Write-Host "[DOWNLOAD] $dcpUrl"
-            $downloaded = $false
-            for ($attempt = 1; $attempt -le 3 -and -not $downloaded; $attempt++) {
-              try {
-                Write-Host "[PROCESS] Download DCP-o-matic attempt $attempt/3 using curl redirect-following."
-                if (Test-Path $dcpInstaller) { Remove-Item $dcpInstaller -Force }
-                $curlArgs = @('-fL','--retry','2','--retry-delay','3','--connect-timeout','30','--max-time','600',
-                  '-A','Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
-                  '-e','https://dcpomatic.com/download.php', '-o',$dcpInstaller, $dcpUrl,
-                  '-w','HTTP_STATUS:%{http_code} FINAL_URL:%{url_effective}')
-                $curlOutput = & curl.exe @curlArgs 2>&1
-                $curlExit = $LASTEXITCODE
-                $curlOutput | ForEach-Object { Write-Host $_ }
-                Write-Host "[PROCESS] curl exit code: $curlExit"
-                if ($curlExit -ne 0) { throw "curl download failed with exit code $curlExit." }
-                if (-not (Test-Path $dcpInstaller)) { throw 'DCP-o-matic installer file was not created.' }
-                $file = Get-Item $dcpInstaller
-                if ($file.Length -lt 10MB) { throw "Downloaded file is too small ($($file.Length) bytes); likely an HTML error response, not the installer." }
-                $stream = [System.IO.File]::OpenRead($dcpInstaller)
-                try { $b1=$stream.ReadByte(); $b2=$stream.ReadByte() } finally { $stream.Dispose() }
-                if ($b1 -ne 0x4D -or $b2 -ne 0x5A) { throw 'Downloaded file does not have a Windows PE (MZ) signature.' }
-                $downloaded = $true
-                Write-Host "[SUCCESS] DCP-o-matic installer downloaded and PE signature verified ($($file.Length) bytes)."
-              } catch {
-                Write-Warning "DCP-o-matic download attempt $attempt failed: $($_.Exception.Message)"
-                Remove-Item $dcpInstaller -Force -ErrorAction SilentlyContinue
-                if ($attempt -lt 3) { Start-Sleep -Seconds (5 * $attempt) }
-              }
-            }
-            if (-not $downloaded) { throw "Could not download the official DCP-o-matic installer from $dcpUrl after 3 attempts." }
-
-            Write-Host '[PROCESS] Run DCP-o-matic installer with unattended switches.'
-            $p = Start-Process -FilePath $dcpInstaller -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
-            Write-Host "[PROCESS] DCP-o-matic installer exit code: $($p.ExitCode)"
-            if ($p.ExitCode -notin @(0,3010)) {
-              Write-Warning "Inno-style switches returned $($p.ExitCode); retrying with NSIS /S."
-              $p = Start-Process -FilePath $dcpInstaller -ArgumentList @('/S') -Wait -PassThru
-              Write-Host "[PROCESS] DCP-o-matic NSIS retry exit code: $($p.ExitCode)"
-            }
-            if ($p.ExitCode -notin @(0,3010)) { throw "DCP-o-matic installer returned exit code $($p.ExitCode)." }
-            Start-Sleep -Seconds 10
-            $exe = Find-InstalledExe @('dcpomatic.exe')
-            if (-not $exe) { throw 'Installer returned success but dcpomatic.exe could not be found; installation verification failed.' }
-            $status['DCP-o-matic'] = 'SUCCESS'
-            Write-Host "[SUCCESS] DCP-o-matic $dcpVersion installed and verified: $exe"
-          } catch { $status['DCP-o-matic'] = 'FAILED'; Write-Error "[FAILED] DCP-o-matic: $($_.Exception.Message)"; }
           foreach ($entry in $status.GetEnumerator()) { Write-Host "[APP STATUS] $($entry.Key): $($entry.Value)" }
           $failedApps = @($status.GetEnumerator() | Where-Object { $_.Value -ne 'SUCCESS' })
           @"
@@ -414,15 +365,8 @@ jobs:
           if ($failedApps.Count -gt 0) {
             Write-Warning "One or more media applications failed: $(($failedApps | ForEach-Object { $_.Key }) -join ', '). Remaining workflow steps will continue so RDP remains available."
           } else {
-            Write-Host '[SUCCESS] All three media applications installed and verified.'
+            Write-Host '[SUCCESS] Both media applications installed and verified.'
           }
-
-          foreach ($entry in $status.GetEnumerator()) { Write-Host "[APP STATUS] $($entry.Key): $($entry.Value)" }
-          @"
-          ## Media application installation
-          $(($status.GetEnumerator() | ForEach-Object { "- **$($_.Key):** $($_.Value)" }) -join "`n")
-          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          Write-Host '[SUCCESS] All three media applications installed and verified.'
 
       - name: Clean optional game launchers and temporary clutter
         id: cleanup
@@ -430,29 +374,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           Write-Host '[START] Remove unnecessary consumer apps and game launchers; preserve Windows and GitHub runner components.'
-          # Remove selected preinstalled consumer Appx packages only. Do not remove
-          # Store frameworks, WebView2, .NET, VC runtimes, Terminal, or runner services.
-          $appxPatterns = @(
-            '*Microsoft.XboxApp*', '*Microsoft.XboxGamingOverlay*', '*Microsoft.Xbox.TCUI*',
-            '*Microsoft.XboxGameOverlay*', '*Microsoft.GamingApp*', '*Microsoft.MicrosoftSolitaireCollection*',
-            '*Microsoft.BingNews*', '*Microsoft.BingWeather*', '*Microsoft.GetHelp*',
-            '*Microsoft.Getstarted*', '*Microsoft.People*', '*Microsoft.WindowsFeedbackHub*',
-            '*Microsoft.YourPhone*', '*Microsoft.ZuneMusic*', '*Microsoft.ZuneVideo*',
-            '*Clipchamp.Clipchamp*', '*MicrosoftTeams*', '*MSTeams*', '*Microsoft.SkypeApp*'
-          )
-          foreach ($pattern in $appxPatterns) {
-            try {
-              Get-AppxPackage -AllUsers -Name $pattern -ErrorAction SilentlyContinue | ForEach-Object {
-                Write-Host "[PROCESS] Remove Appx package $($_.Name)"
-                Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction Stop
-                Write-Host "[SUCCESS] Removed Appx package $($_.Name)"
-              }
-              Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like $pattern.Trim('*') -or $_.PackageName -like $pattern } | ForEach-Object {
-                Write-Host "[PROCESS] Remove provisioned package $($_.DisplayName)"
-                Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction Stop | Out-Null
-              }
-            } catch { Write-Warning "Optional Appx cleanup for pattern $pattern: $($_.Exception.Message)" }
-          }
+          # Skip broad all-users Appx/provisioned-package sweeps: they can take several minutes
+          # and are not required for RDP/media encoding. Remove only the two requested launchers below.
           $targets = @('Unity Hub', 'Epic Games Launcher')
           $uninstallKeys = @(
             'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -645,7 +568,7 @@ jobs:
             'Install Tailscale' = $env:TAILSCALE_INSTALL_OUTCOME
             'Connect to Tailscale' = $env:TAILSCALE_CONNECT_OUTCOME
             'Download/extract essentials ZIP' = $env:ESSENTIALS_OUTCOME
-            'Install HandBrake, MKVToolNix and DCP-o-matic' = $env:MEDIA_APPS_OUTCOME
+            'Install HandBrake and MKVToolNix' = $env:MEDIA_APPS_OUTCOME
             'Remove optional consumer apps/game launchers' = $env:CLEANUP_OUTCOME
             'Verify RDP listener' = $env:RDP_VERIFY_OUTCOME
             'Publish RDP details' = $env:RDP_DETAILS_OUTCOME
