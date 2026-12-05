@@ -6,11 +6,14 @@ on:
 jobs:
   secure-rdp:
     runs-on: windows-latest
+    # GitHub-hosted Windows runners have a hard six-hour job limit.
     timeout-minutes: 360
     env:
-      # Store the actual token in GitHub: Settings > Secrets and variables > Actions
+      TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+      ESSENTIALS_ZIP_URL: ${{ secrets.ESSENTIALS_ZIP_URL }}
       GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
       GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
 
     steps:
       - name: Start six-hour RDP countdown
@@ -19,123 +22,223 @@ jobs:
           $started = Get-Date
           $deadline = $started.AddHours(6)
           "RDP_DEADLINE=$($deadline.ToString('o'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "RDP session timer started: $($started.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
-          Write-Host "Scheduled stop time: $($deadline.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+          Write-Host "RDP timer started: $($started.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+          Write-Host "Scheduled workflow stop: $($deadline.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
 
-      - name: Configure Core RDP Settings
+      - name: Configure RDP and firewall
         shell: pwsh
         run: |
-          # Enable RDP while retaining Network Level Authentication (NLA).
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name 'fDenyTSConnections' -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'UserAuthentication' -Value 1 -Force
+          $ErrorActionPreference = 'Stop'
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'SecurityLayer' -Value 1 -Force
 
-          # Restrict inbound RDP to Tailscale CGNAT addresses only.
-          netsh advfirewall firewall delete rule name='RDP-Tailscale'
-          netsh advfirewall firewall add rule name='RDP-Tailscale' `
-            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
-          Restart-Service -Name TermService -Force
+          # Keep inbound traffic blocked except RDP arriving from Tailscale addresses.
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Disable-NetFirewallRule -ErrorAction SilentlyContinue
+          Remove-NetFirewallRule -DisplayName 'RDP-Tailscale-Only' -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName 'RDP-Tailscale-Only' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
 
-      - name: Create RDP User
+      - name: Create RDP user AF
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $username = 'AF'
-          $password = 'Afzan'
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          $password = $env:RDP_PASSWORD
+          if ([string]::IsNullOrWhiteSpace($password)) { throw 'Missing GitHub Actions secret: RDP_PASSWORD' }
 
-          # Remove a pre-existing account from a reused runner image, if present.
+          # This temporary runner is configured to accept the requested 5-character password.
+          # This weak password is only exposed over the private Tailscale network; use a stronger one if possible.
+          $policyFile = Join-Path $env:TEMP 'rdp-password-policy.inf'
+          @'
+          [Unicode]
+          Unicode=yes
+          [Version]
+          signature="$CHICAGO$"
+          Revision=1
+          [System Access]
+          MinimumPasswordLength = 5
+          PasswordComplexity = 0
+          PasswordHistorySize = 0
+          '@ | Set-Content -LiteralPath $policyFile -Encoding Unicode
+          secedit.exe /configure /db (Join-Path $env:TEMP 'rdp-password-policy.sdb') /cfg $policyFile /areas SECURITYPOLICY
+          if ($LASTEXITCODE -ne 0) { throw "secedit failed with exit code $LASTEXITCODE" }
+          net.exe accounts /minpwlen:5 | Out-Host
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
           if (Get-LocalUser -Name $username -ErrorAction SilentlyContinue) {
             Remove-LocalUser -Name $username
           }
-          New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -PasswordNeverExpires
+          New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -PasswordNeverExpires -Description 'Temporary Tailscale RDP account' | Out-Null
           Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $username
-
-          if (-not (Get-LocalUser -Name $username)) {
-            throw 'RDP user creation failed.'
-          }
+          if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) { throw 'RDP user creation failed.' }
           "RDP_USERNAME=$username" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "RDP_PASSWORD=$password" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host 'RDP account AF created successfully.'
 
       - name: Install Tailscale
-        run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-          
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
-
-      - name: Establish Tailscale Connection
-        run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-          
-          # Wait for Tailscale to assign an IP
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
-          }
-          
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
-      - name: Download and extract essentials archive
         shell: pwsh
-        env:
-          ESSENTIALS_ZIP_URL: ${{ secrets.ESSENTIALS_ZIP_URL }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) { throw 'Missing GitHub Actions secret: TAILSCALE_AUTH_KEY' }
+          $installer = Join-Path $env:TEMP 'tailscale-setup.msi'
+          Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $installer
+          $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$installer`"", '/qn', '/norestart') -Wait -PassThru
+          Remove-Item $installer -Force -ErrorAction SilentlyContinue
+          if ($process.ExitCode -notin @(0, 3010)) { throw "Tailscale installer failed: $($process.ExitCode)" }
+          $tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+          if (-not (Test-Path $tailscaleExe)) { throw 'Tailscale was not installed.' }
+
+      - name: Connect to Tailscale
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+          & $tailscaleExe up --authkey="$env:TS_AUTHKEY" --hostname="gh-rdp-$env:GITHUB_RUN_ID" --unattended
+          if ($LASTEXITCODE -ne 0) { throw "Tailscale up failed with exit code $LASTEXITCODE" }
+
+          $tsIP = $null
+          for ($i = 0; $i -lt 30 -and -not $tsIP; $i++) {
+            Start-Sleep -Seconds 2
+            $candidate = (& $tailscaleExe ip -4 2>$null | Select-Object -First 1).Trim()
+            if ($candidate -match '^100\.') { $tsIP = $candidate }
+          }
+          if (-not $tsIP) { throw 'Tailscale did not assign a 100.x IP address.' }
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Tailscale IP: $tsIP"
+
+      - name: Download and extract essentials ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:ESSENTIALS_ZIP_URL)) {
-            Write-Warning "ESSENTIALS_ZIP_URL secret is not configured; skipping archive download."
-            exit 0
+            Write-Warning 'ESSENTIALS_ZIP_URL secret is missing; skipping ZIP download.'
+          } else {
+            $toolsDir = 'C:\Tools'
+            $zipPath = Join-Path $toolsDir 'Essentials.zip'
+            $extractDir = Join-Path $toolsDir 'Extracted'
+            New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+            Invoke-WebRequest -Uri $env:ESSENTIALS_ZIP_URL -OutFile $zipPath
+            if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -lt 100) { throw 'ZIP download failed or returned an invalid/empty file.' }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+            try { if ($archive.Entries.Count -eq 0) { throw 'The downloaded ZIP is empty.' } } finally { $archive.Dispose() }
+            if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+            Write-Host "Extracted ZIP to $extractDir"
+            Get-ChildItem -LiteralPath $extractDir -Recurse -File | Select-Object FullName, Length, Extension | Format-Table -AutoSize
+            Write-Host 'For safety, unknown EXE/MSI installers are not run automatically.'
           }
-          $toolsDir = 'C:\Tools'
-          $zipPath = Join-Path $toolsDir 'Downloads.zip'
-          $extractDir = Join-Path $toolsDir 'Extracted'
-          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
-          Invoke-WebRequest -Uri $env:ESSENTIALS_ZIP_URL -OutFile $zipPath
-          if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -lt 100) {
-            throw 'Archive download failed or returned an unexpectedly small file.'
-          }
-          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
-          Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
-          Write-Host "Extracted archive to $extractDir. Contents:"
-          Get-ChildItem -LiteralPath $extractDir -Recurse -File |
-            Select-Object FullName, Length, Extension | Format-Table -AutoSize
-          Write-Warning 'Files have been extracted but installers are NOT being run automatically until the archive contents are inspected and verified.'
 
-      - name: Verify RDP Accessibility
+      - name: Verify RDP listener
+        shell: pwsh
         run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
+          $ErrorActionPreference = 'Stop'
+          $listener = $null
+          for ($i = 0; $i -lt 20 -and -not $listener; $i++) {
+            $listener = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $listener) { Start-Sleep -Seconds 3 }
           }
-          Write-Host "TCP connectivity successful!"
+          if (-not $listener) { throw 'RDP is not listening on TCP port 3389.' }
+          Write-Host "RDP listener is active. Tailscale address: $env:TAILSCALE_IP"
 
-      - name: Maintain Connection
+      - name: Publish RDP connection details
+        shell: pwsh
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: $env:RDP_USERNAME"
-          Write-Host "Password: $env:RDP_PASSWORD"
-          Write-Host "==================`n"
-          
-          # Countdown to the six-hour GitHub-hosted runner limit.
-          $deadline = [DateTimeOffset]::Parse($env:RDP_DEADLINE).ToLocalTime()
-          while ((Get-Date) -lt $deadline.LocalDateTime) {
-              $remaining = $deadline.LocalDateTime - (Get-Date)
-              if ($remaining.TotalSeconds -le 0) { break }
-              Write-Host ("[{0}] RDP ACTIVE | Time remaining: {1:00}:{2:00}:{3:00} | Stops at: {4}" -f (Get-Date), [int]$remaining.TotalHours, $remaining.Minutes, $remaining.Seconds, $deadline.ToString('yyyy-MM-dd HH:mm:ss zzz'))
-              Start-Sleep -Seconds ([Math]::Min(60, [Math]::Max(1, [int]$remaining.TotalSeconds)))
+          @"
+          ## RDP is ready
+          - **Address:** ``$env:TAILSCALE_IP``
+          - **Username:** ``AF``
+          - **Password:** Use the value stored in the GitHub ``RDP_PASSWORD`` secret.
+          - **Upload watch folder:** ``C:\Encode\ToUpload``
+          - **Six-hour stop:** ``$env:RDP_DEADLINE``
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          New-Item -ItemType Directory -Path 'C:\Encode\ToUpload' -Force | Out-Null
+          New-Item -ItemType Directory -Path 'C:\Encode\Uploaded' -Force | Out-Null
+
+      - name: Maintain RDP and upload completed files to Gofile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Add-Type -AssemblyName System.Net.Http
+          $watchDir = 'C:\Encode\ToUpload'
+          $uploadedDir = 'C:\Encode\Uploaded'
+          $stability = @{}
+          $client = $null
+
+          if (-not [string]::IsNullOrWhiteSpace($env:GOFILE_TOKEN)) {
+            $client = [System.Net.Http.HttpClient]::new()
+            $client.Timeout = [TimeSpan]::FromHours(2)
+            $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $env:GOFILE_TOKEN)
+            Write-Host 'Gofile upload watcher enabled. Put completed files in C:\Encode\ToUpload.'
+          } else {
+            Write-Warning 'GOFILE_TOKEN secret is missing; Gofile auto-upload is disabled.'
           }
-          Write-Host 'Six-hour RDP timer reached. The workflow is ending now.'
+
+          $deadline = [DateTimeOffset]::Parse($env:RDP_DEADLINE).LocalDateTime
+          try {
+            while ((Get-Date) -lt $deadline) {
+              $now = Get-Date
+              $remaining = $deadline - $now
+              Write-Host ("[{0}] RDP ACTIVE | Remaining {1:00}:{2:00}:{3:00} | Address {4}" -f $now, [int]$remaining.TotalHours, $remaining.Minutes, $remaining.Seconds, $env:TAILSCALE_IP)
+
+              if ($client) {
+                Get-ChildItem -LiteralPath $watchDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+                  $file = $_
+                  $key = $file.FullName.ToLowerInvariant()
+                  if (-not $stability.ContainsKey($key)) {
+                    $stability[$key] = @{ Length = $file.Length; Changed = $now; Uploading = $false }
+                    return
+                  }
+                  $state = $stability[$key]
+                  if ($state.Uploading) { return }
+                  if ($state.Length -ne $file.Length) {
+                    $state.Length = $file.Length
+                    $state.Changed = $now
+                    return
+                  }
+                  if (($now - $state.Changed).TotalSeconds -lt 180) { return }
+
+                  $stream = $null
+                  $multipart = $null
+                  try {
+                    # Exclusive open confirms the encoder has released the file.
+                    $stream = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+                    $state.Uploading = $true
+                    $multipart = [System.Net.Http.MultipartFormDataContent]::new()
+                    $filePart = [System.Net.Http.StreamContent]::new($stream)
+                    $filePart.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new('application/octet-stream')
+                    $multipart.Add($filePart, 'file', $file.Name)
+                    if (-not [string]::IsNullOrWhiteSpace($env:GOFILE_FOLDER_ID)) {
+                      $folderPart = [System.Net.Http.StringContent]::new($env:GOFILE_FOLDER_ID)
+                      $multipart.Add($folderPart, 'folderId')
+                    }
+                    $response = $client.PostAsync('https://upload.gofile.io/uploadfile', $multipart).GetAwaiter().GetResult()
+                    $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    if (-not $response.IsSuccessStatusCode) { throw "Gofile HTTP $([int]$response.StatusCode): $body" }
+                    $result = $body | ConvertFrom-Json
+                    if ($result.status -ne 'ok') { throw "Gofile upload failed: $body" }
+                    $downloadPage = $result.data.downloadPage
+                    Write-Host "Gofile upload complete: $($file.Name) | $downloadPage"
+                    $stream.Dispose(); $stream = $null
+                    $multipart.Dispose(); $multipart = $null
+                    $destination = Join-Path $uploadedDir $file.Name
+                    if (Test-Path $destination) { $destination = Join-Path $uploadedDir ("{0}_{1}{2}" -f $file.BaseName, [guid]::NewGuid().ToString('N').Substring(0,8), $file.Extension) }
+                    Move-Item -LiteralPath $file.FullName -Destination $destination -Force
+                    $stability.Remove($key)
+                  } catch {
+                    Write-Warning "Upload not completed for $($file.Name): $($_.Exception.Message). Will retry after another 3 minutes."
+                    $state.Uploading = $false
+                    $state.Changed = Get-Date
+                  } finally {
+                    if ($stream) { $stream.Dispose() }
+                    if ($multipart) { $multipart.Dispose() }
+                  }
+                }
+              }
+              Start-Sleep -Seconds 30
+            }
+          } finally {
+            if ($client) { $client.Dispose() }
+          }
+          Write-Host 'Six-hour timer reached; workflow is ending.'
