@@ -9,7 +9,6 @@ jobs:
     # GitHub-hosted Windows runners have a hard six-hour job limit.
     timeout-minutes: 360
     env:
-      TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
       ESSENTIALS_ZIP_URL: ${{ secrets.ESSENTIALS_ZIP_URL }}
       GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
       GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
@@ -89,23 +88,35 @@ jobs:
           $tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
           if (-not (Test-Path $tailscaleExe)) { throw 'Tailscale was not installed.' }
 
-      - name: Connect to Tailscale
+      - name: Connect to Tailscale (interactive login button)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
-          & $tailscaleExe up --authkey="$env:TS_AUTHKEY" --hostname="gh-rdp-$env:GITHUB_RUN_ID" --unattended
-          if ($LASTEXITCODE -ne 0) { throw "Tailscale up failed with exit code $LASTEXITCODE" }
+          $hostname = "gh-rdp-$env:GITHUB_RUN_ID"
 
-          $tsIP = $null
-          for ($i = 0; $i -lt 30 -and -not $tsIP; $i++) {
-            Start-Sleep -Seconds 2
-            $candidate = (& $tailscaleExe ip -4 2>$null | Select-Object -First 1).Trim()
-            if ($candidate -match '^100\.') { $tsIP = $candidate }
+          # Start Tailscale without an auth key so it prints a one-time browser login URL.
+          $upOutput = & $tailscaleExe up --hostname=$hostname 2>&1 | Out-String
+          Write-Host $upOutput
+          $loginMatch = [regex]::Match($upOutput, 'https://login\.tailscale\.com/a/[A-Za-z0-9]+')
+          if ($loginMatch.Success) {
+            $loginUrl = $loginMatch.Value
+            Write-Host "Open this Tailscale login URL to authorize the temporary RDP machine: $loginUrl"
+            "## Tailscale login required`n`n[**Click here to log in and authorize this RDP machine**]($loginUrl)`n`nAfter approving it, return to this run; the workflow will continue automatically." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
-          if (-not $tsIP) { throw 'Tailscale did not assign a 100.x IP address.' }
+
+          # Wait up to 15 minutes for browser authorization and a Tailscale IP.
+          $tsIP = $null
+          for ($i = 0; $i -lt 90 -and -not $tsIP; $i++) {
+            Start-Sleep -Seconds 10
+            $candidate = (& $tailscaleExe ip -4 2>$null | Select-Object -First 1)
+            if ($candidate) { $candidate = $candidate.Trim() }
+            if ($candidate -match '^100\.') { $tsIP = $candidate }
+            elseif (($i % 6) -eq 0) { Write-Host 'Waiting for Tailscale browser login...' }
+          }
+          if (-not $tsIP) { throw 'Tailscale login was not completed within 15 minutes. Open the login button in the job summary and rerun if needed.' }
           "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Tailscale IP: $tsIP"
+          Write-Host "Tailscale connected. IP: $tsIP"
 
       - name: Download and extract essentials ZIP
         shell: pwsh
@@ -129,6 +140,45 @@ jobs:
             Get-ChildItem -LiteralPath $extractDir -Recurse -File | Select-Object FullName, Length, Extension | Format-Table -AutoSize
             Write-Host 'For safety, unknown EXE/MSI installers are not run automatically.'
           }
+
+      - name: Install MKVToolNix, HandBrake and DCP-o-matic
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+          if (-not $winget) { throw 'WinGet is not available on this runner; cannot install the media applications.' }
+
+          # Install from the WinGet community source; WinGet verifies installer hashes from its manifests.
+          $packages = @(
+            'MoritzBunkus.MKVToolNix',
+            'HandBrake.HandBrake'
+          )
+          foreach ($id in $packages) {
+            Write-Host "Installing $id ..."
+            & $winget.Source install --id $id --exact --silent --scope machine --accept-package-agreements --accept-source-agreements --disable-interactivity
+            if ($LASTEXITCODE -ne 0) { throw "WinGet installation failed for $id (exit $LASTEXITCODE)." }
+          }
+
+          # DCP-o-matic is downloaded from its official Windows 64-bit download page.
+          $dcpUrl = 'https://www.dcpomatic.com/dl?id=windows-64&paid=0&version=2.18.52'
+          $dcpInstaller = Join-Path $env:TEMP 'dcp-o-matic-windows-x64.exe'
+          Write-Host 'Downloading DCP-o-matic from its official website ...'
+          Invoke-WebRequest -Uri $dcpUrl -OutFile $dcpInstaller -MaximumRedirection 10
+          if (-not (Test-Path $dcpInstaller) -or (Get-Item $dcpInstaller).Length -lt 1MB) { throw 'DCP-o-matic download did not return a valid installer.' }
+          $signature = Get-AuthenticodeSignature -FilePath $dcpInstaller
+          if ($signature.Status -notin @('Valid', 'NotSigned')) { throw "DCP-o-matic installer signature check failed: $($signature.Status)" }
+          Write-Host "DCP-o-matic installer signature status: $($signature.Status)"
+          $dcpProcess = Start-Process -FilePath $dcpInstaller -ArgumentList '/S' -Wait -PassThru
+          if ($dcpProcess.ExitCode -ne 0) { throw "DCP-o-matic installer failed with exit code $($dcpProcess.ExitCode)." }
+          Remove-Item $dcpInstaller -Force -ErrorAction SilentlyContinue
+
+          Write-Host 'Media application installation commands completed.'
+          @'
+          ## Media applications
+          - MKVToolNix: installed using WinGet (`MoritzBunkus.MKVToolNix`).
+          - HandBrake: installed using WinGet (`HandBrake.HandBrake`).
+          - DCP-o-matic: downloaded from the official Windows x64 download page and installed silently.
+          '@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Verify RDP listener
         shell: pwsh
