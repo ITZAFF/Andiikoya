@@ -5,7 +5,7 @@ on:
 
 jobs:
   secure-rdp:
-    runs-on: windows-latest
+    runs-on: windows-2022
     # GitHub-hosted Windows runners have a hard six-hour job limit.
     timeout-minutes: 360
     env:
@@ -27,6 +27,36 @@ jobs:
           Write-Host "RDP timer started: $($started.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
           Write-Host "Scheduled workflow stop: $($deadline.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
           Write-Host '[SUCCESS] Countdown initialized'
+
+      - name: Verify four-core runner allocation
+        id: cpu_check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host '[START] Detect Windows runner CPU and memory'
+          $processors = @(Get-CimInstance -ClassName Win32_Processor)
+          $logicalCores = ($processors | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+          $physicalCores = ($processors | Measure-Object -Property NumberOfCores -Sum).Sum
+          $memoryGB = [math]::Round((Get-CimInstance -ClassName Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+          $cpuNames = ($processors | Select-Object -ExpandProperty Name -Unique) -join '; '
+          Write-Host "CPU: $cpuNames"
+          Write-Host "Physical cores: $physicalCores"
+          Write-Host "Logical processors: $logicalCores"
+          Write-Host "Memory: $memoryGB GB"
+          "RUNNER_LOGICAL_CORES=$logicalCores" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RUNNER_MEMORY_GB=$memoryGB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          @"
+          ## Runner hardware
+          - **OS image:** Windows Server 2022 (`windows-2022`)
+          - **CPU:** $cpuNames
+          - **Physical cores:** $physicalCores
+          - **Logical processors:** $logicalCores
+          - **RAM:** $memoryGB GB
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if ($logicalCores -lt 4) {
+            throw "This runner exposes only $logicalCores logical processors. A standard 4-core Windows runner is available for public repositories; private repositories normally receive 2 cores. YAML cannot upgrade the allocated hardware."
+          }
+          Write-Host '[SUCCESS] Runner exposes at least four logical processors.'
 
       - name: Configure RDP and firewall
         id: rdp_config
@@ -330,6 +360,7 @@ jobs:
         shell: pwsh
         env:
           COUNTDOWN_OUTCOME: ${{ steps.countdown.outcome }}
+          CPU_CHECK_OUTCOME: ${{ steps.cpu_check.outcome }}
           RDP_CONFIG_OUTCOME: ${{ steps.rdp_config.outcome }}
           CREATE_USER_OUTCOME: ${{ steps.create_user.outcome }}
           TAILSCALE_INSTALL_OUTCOME: ${{ steps.tailscale_install.outcome }}
@@ -342,6 +373,7 @@ jobs:
           Write-Host '================ FINAL PROCESS STATUS ================'
           $statuses = [ordered]@{
             'Six-hour countdown' = $env:COUNTDOWN_OUTCOME
+            'Verify four-core runner allocation' = $env:CPU_CHECK_OUTCOME
             'RDP and firewall configuration' = $env:RDP_CONFIG_OUTCOME
             'Create RDP user AF' = $env:CREATE_USER_OUTCOME
             'Install Tailscale' = $env:TAILSCALE_INSTALL_OUTCOME
