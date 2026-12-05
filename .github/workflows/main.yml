@@ -6,56 +6,56 @@ on:
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360
+    env:
+      # Store the actual token in GitHub: Settings > Secrets and variables > Actions
+      GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+      GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
 
     steps:
-      - name: Configure Core RDP Settings
+      - name: Start six-hour RDP countdown
+        shell: pwsh
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
+          $started = Get-Date
+          $deadline = $started.AddHours(6)
+          "RDP_DEADLINE=$($deadline.ToString('o'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "RDP session timer started: $($started.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+          Write-Host "Scheduled stop time: $($deadline.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+
+      - name: Configure Core RDP Settings
+        shell: pwsh
+        run: |
+          # Enable RDP while retaining Network Level Authentication (NLA).
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
+            -Name 'fDenyTSConnections' -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+            -Name 'UserAuthentication' -Value 1 -Force
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
-
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          # Restrict inbound RDP to Tailscale CGNAT addresses only.
+          netsh advfirewall firewall delete rule name='RDP-Tailscale'
+          netsh advfirewall firewall add rule name='RDP-Tailscale' `
+            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
           Restart-Service -Name TermService -Force
 
-      - name: Create RDP User with Secure Password
+      - name: Create RDP User
+        shell: pwsh
         run: |
-          Add-Type -AssemblyName System.Security
-          $charSet = @{
-              Upper   = [char[]](65..90)      # A-Z
-              Lower   = [char[]](97..122)     # a-z
-              Number  = [char[]](48..57)      # 0-9
-              Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
-          }
-          $rawPassword = @()
-          $rawPassword += $charSet.Upper | Get-Random -Count 4
-          $rawPassword += $charSet.Lower | Get-Random -Count 4
-          $rawPassword += $charSet.Number | Get-Random -Count 4
-          $rawPassword += $charSet.Special | Get-Random -Count 4
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $username = 'AF'
+          $password = 'Afzan'
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-          
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-          
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
+
+          # Remove a pre-existing account from a reused runner image, if present.
+          if (Get-LocalUser -Name $username -ErrorAction SilentlyContinue) {
+            Remove-LocalUser -Name $username
           }
+          New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -PasswordNeverExpires
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $username
+
+          if (-not (Get-LocalUser -Name $username)) {
+            throw 'RDP user creation failed.'
+          }
+          "RDP_USERNAME=$username" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_PASSWORD=$password" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install Tailscale
         run: |
@@ -86,6 +86,30 @@ jobs:
           }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
       
+      - name: Download and extract essentials archive
+        shell: pwsh
+        env:
+          ESSENTIALS_ZIP_URL: ${{ secrets.ESSENTIALS_ZIP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ESSENTIALS_ZIP_URL)) {
+            Write-Warning "ESSENTIALS_ZIP_URL secret is not configured; skipping archive download."
+            exit 0
+          }
+          $toolsDir = 'C:\Tools'
+          $zipPath = Join-Path $toolsDir 'Downloads.zip'
+          $extractDir = Join-Path $toolsDir 'Extracted'
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          Invoke-WebRequest -Uri $env:ESSENTIALS_ZIP_URL -OutFile $zipPath
+          if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -lt 100) {
+            throw 'Archive download failed or returned an unexpectedly small file.'
+          }
+          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+          Write-Host "Extracted archive to $extractDir. Contents:"
+          Get-ChildItem -LiteralPath $extractDir -Recurse -File |
+            Select-Object FullName, Length, Extension | Format-Table -AutoSize
+          Write-Warning 'Files have been extracted but installers are NOT being run automatically until the archive contents are inspected and verified.'
+
       - name: Verify RDP Accessibility
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
@@ -102,12 +126,16 @@ jobs:
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
+          Write-Host "Username: $env:RDP_USERNAME"
+          Write-Host "Password: $env:RDP_PASSWORD"
           Write-Host "==================`n"
           
-          # Keep runner active indefinitely (or until manually cancelled)
-          while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-              Start-Sleep -Seconds 300
+          # Countdown to the six-hour GitHub-hosted runner limit.
+          $deadline = [DateTimeOffset]::Parse($env:RDP_DEADLINE).ToLocalTime()
+          while ((Get-Date) -lt $deadline.LocalDateTime) {
+              $remaining = $deadline.LocalDateTime - (Get-Date)
+              if ($remaining.TotalSeconds -le 0) { break }
+              Write-Host ("[{0}] RDP ACTIVE | Time remaining: {1:00}:{2:00}:{3:00} | Stops at: {4}" -f (Get-Date), [int]$remaining.TotalHours, $remaining.Minutes, $remaining.Seconds, $deadline.ToString('yyyy-MM-dd HH:mm:ss zzz'))
+              Start-Sleep -Seconds ([Math]::Min(60, [Math]::Max(1, [int]$remaining.TotalSeconds)))
           }
+          Write-Host 'Six-hour RDP timer reached. The workflow is ending now.'
