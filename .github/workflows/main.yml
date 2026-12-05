@@ -191,51 +191,6 @@ jobs:
             Write-Host '[SUCCESS] ZIP downloaded, validated and extracted.'
           }
 
-      - name: Install MKVToolNix, HandBrake and DCP-o-matic
-        id: media_install
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Write-Host '[START] Install MKVToolNix, HandBrake and DCP-o-matic'
-          $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
-          if (-not $winget) { throw 'WinGet is not available on this runner; cannot install the media applications.' }
-
-          # Install from the WinGet community source; WinGet verifies installer hashes from its manifests.
-          $packages = @(
-            'MoritzBunkus.MKVToolNix',
-            'HandBrake.HandBrake'
-          )
-          foreach ($id in $packages) {
-            Write-Host "[START] Installing $id ..."
-            & $winget.Source install --id $id --exact --silent --scope machine --accept-package-agreements --accept-source-agreements --disable-interactivity
-            $installExit = $LASTEXITCODE
-            if ($installExit -ne 0) { Write-Host "[FAILED] $id installer exit code: $installExit"; throw "WinGet installation failed for $id (exit $installExit)." }
-            Write-Host "[SUCCESS] $id installation command completed."
-          }
-
-          # DCP-o-matic is downloaded from its official Windows 64-bit download page.
-          $dcpUrl = 'https://www.dcpomatic.com/dl?id=windows-64&paid=0&version=2.18.52'
-          $dcpInstaller = Join-Path $env:TEMP 'dcp-o-matic-windows-x64.exe'
-          Write-Host '[START] Downloading DCP-o-matic from its official website ...'
-          Invoke-WebRequest -Uri $dcpUrl -OutFile $dcpInstaller -MaximumRedirection 10
-          if (-not (Test-Path $dcpInstaller) -or (Get-Item $dcpInstaller).Length -lt 1MB) { throw 'DCP-o-matic download did not return a valid installer.' }
-          $signature = Get-AuthenticodeSignature -FilePath $dcpInstaller
-          if ($signature.Status -notin @('Valid', 'NotSigned')) { throw "DCP-o-matic installer signature check failed: $($signature.Status)" }
-          Write-Host "DCP-o-matic installer signature status: $($signature.Status)"
-          $dcpProcess = Start-Process -FilePath $dcpInstaller -ArgumentList '/S' -Wait -PassThru
-          if ($dcpProcess.ExitCode -ne 0) { Write-Host "[FAILED] DCP-o-matic installer exit code: $($dcpProcess.ExitCode)"; throw "DCP-o-matic installer failed with exit code $($dcpProcess.ExitCode)." }
-          Write-Host '[SUCCESS] DCP-o-matic installer returned success.'
-          Remove-Item $dcpInstaller -Force -ErrorAction SilentlyContinue
-
-          Write-Host 'Media application installation commands completed.'
-          Write-Host '[SUCCESS] All three application installer commands returned success.'
-          @'
-          ## Media applications
-          - MKVToolNix: installed using WinGet (`MoritzBunkus.MKVToolNix`).
-          - HandBrake: installed using WinGet (`HandBrake.HandBrake`).
-          - DCP-o-matic: downloaded from the official Windows x64 download page and installed silently.
-          '@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-
       - name: Verify RDP listener
         id: rdp_verify
         shell: pwsh
@@ -380,7 +335,6 @@ jobs:
           TAILSCALE_INSTALL_OUTCOME: ${{ steps.tailscale_install.outcome }}
           TAILSCALE_CONNECT_OUTCOME: ${{ steps.tailscale_connect.outcome }}
           ESSENTIALS_OUTCOME: ${{ steps.essentials.outcome }}
-          MEDIA_INSTALL_OUTCOME: ${{ steps.media_install.outcome }}
           RDP_VERIFY_OUTCOME: ${{ steps.rdp_verify.outcome }}
           RDP_DETAILS_OUTCOME: ${{ steps.rdp_details.outcome }}
           MAINTAIN_OUTCOME: ${{ steps.maintain.outcome }}
@@ -393,7 +347,6 @@ jobs:
             'Install Tailscale' = $env:TAILSCALE_INSTALL_OUTCOME
             'Connect to Tailscale' = $env:TAILSCALE_CONNECT_OUTCOME
             'Download/extract essentials ZIP' = $env:ESSENTIALS_OUTCOME
-            'Install MKVToolNix/HandBrake/DCP-o-matic' = $env:MEDIA_INSTALL_OUTCOME
             'Verify RDP listener' = $env:RDP_VERIFY_OUTCOME
             'Publish RDP details' = $env:RDP_DETAILS_OUTCOME
             'Maintain RDP/Gofile uploads' = $env:MAINTAIN_OUTCOME
