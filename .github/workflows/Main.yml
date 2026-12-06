@@ -4,29 +4,61 @@ on:
   workflow_dispatch:
 
 jobs:
-  secure-rdp:
+  affzuhh:
     runs-on: windows-2022
-    # GitHub-hosted Windows runners have a hard six-hour job limit.
+    permissions:
+      contents: read
+      actions: read
+    # GitHub-hosted Windows runners have a hard six-hour job limit; the stop timer ends the session ~2 min earlier.
     timeout-minutes: 360
     env:
+      GH_TOKEN: ${{ github.token }}
       ESSENTIALS_ZIP_URL: ${{ secrets.ESSENTIALS_ZIP_URL }}
       GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
       GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
       RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
       TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+      DCPOMATIC_MIRROR_URL: ${{ secrets.DCPOMATIC_MIRROR_URL }}
 
     steps:
-      - name: Start six-hour RDP countdown
+      - name: Start runner stop timer
         id: countdown
         shell: pwsh
         run: |
-          Write-Host '[START] Six-hour countdown'
-          $started = Get-Date
-          $deadline = $started.AddHours(6)
+          $ErrorActionPreference = 'Continue'
+          Write-Host '[START] Runner stop timer'
+          $limitMinutes  = 360   # GitHub hard limit for hosted-runner jobs
+          $marginMinutes = 2     # stop a little early so the final steps can finish
+          $now = (Get-Date).ToUniversalTime()
+          $jobStart = $null
+          try {
+            $json = ((& curl.exe -fsSL --max-time 20 -H "Authorization: Bearer $env:GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs?per_page=100") -join "`n") | ConvertFrom-Json
+            $job = $json.jobs | Where-Object { $_.status -eq 'in_progress' -and $_.runner_name -eq $env:RUNNER_NAME } | Select-Object -First 1
+            if ($job -and $job.started_at) { $jobStart = ([datetime]$job.started_at).ToUniversalTime() }
+          } catch { Write-Warning "Could not read job start time from the GitHub API: $($_.Exception.Message)" }
+
+          if ($jobStart) {
+            $deadline = $jobStart.AddMinutes($limitMinutes - $marginMinutes)
+            $source = 'based on the exact job start time'
+          } else {
+            $deadline = $now.AddMinutes($limitMinutes - 6)
+            $source = 'estimated (GitHub API unavailable), includes a safety margin'
+          }
+          $human = $deadline.ToString('yyyy-MM-dd HH:mm') + ' UTC'
+          $left  = $deadline - $now
           "RDP_DEADLINE=$($deadline.ToString('o'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "RDP timer started: $($started.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
-          Write-Host "Scheduled workflow stop: $($deadline.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
-          Write-Host '[SUCCESS] Countdown initialized'
+          "RDP_DEADLINE_HUMAN=$human" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Runner stops at: $human ($source)"
+          Write-Host ("Time available: {0}h {1:00}m" -f [math]::Floor($left.TotalHours), $left.Minutes)
+          $tz = $deadline.ToString('yyyyMMdd') + 'T' + $deadline.ToString('HHmm')
+          @"
+          ## Runner stop time
+          - **Runner stops at:** **$human** ($source)
+          - **Time available now:** $([math]::Floor($left.TotalHours))h $($left.Minutes.ToString('00'))m
+          - [Convert to my local time](https://www.timeanddate.com/worldclock/fixedtime.html?iso=$tz)
+          - A live countdown also appears in the corner of the RDP desktop.
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host '[SUCCESS] Stop timer initialized'
 
       - name: Configure D drive as default workspace
         id: storage_setup
@@ -67,6 +99,77 @@ jobs:
           - **Successfully uploaded files:** $($paths.UPLOADED_DIR)
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           Write-Host '[SUCCESS] Workspace folders created.'
+
+      - name: Speed tuning (max-performance power plan, Defender off, background services)
+        id: speed_tuning
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host '[START] Maximum-performance tuning'
+          $summary = @('## Performance boost')
+
+          # --- 1) Power: Ultimate Performance (falls back to High performance), CPU pinned at 100%, no core parking ---
+          try {
+            $dup = (powercfg /duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>&1 | Out-String)
+            if ($dup -match '([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') { $plan = $Matches[1]; $planName = 'Ultimate Performance' }
+            else { $plan = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'; $planName = 'High performance' }
+            powercfg /setactive $plan | Out-Null
+            foreach ($setting in @(@('PROCTHROTTLEMIN', 100), @('PROCTHROTTLEMAX', 100), @('CPMINCORES', 100), @('CPMAXCORES', 100), @('PERFBOOSTMODE', 2), @('SYSCOOLPOL', 1))) {
+              powercfg /setacvalueindex $plan SUB_PROCESSOR $setting[0] $setting[1] 2>&1 | Out-Null
+            }
+            powercfg /change monitor-timeout-ac 0 | Out-Null
+            powercfg /change standby-timeout-ac 0 | Out-Null
+            powercfg /change disk-timeout-ac 0 | Out-Null
+            powercfg /setactive $plan | Out-Null
+            Write-Host "[OK] Power plan: $planName; CPU min/max 100%, core parking off, aggressive turbo boost."
+            $summary += "- :zap: Power plan **$planName**, CPU locked at 100%, core parking off, turbo boost aggressive"
+          } catch { Write-Warning "Power plan: $($_.Exception.Message)" }
+
+          # --- 2) Defender: no real-time scanning (biggest drag on installs, extraction and encodes) ---
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true -ErrorAction Stop
+            Write-Host '[OK] Defender real-time scanning disabled.'
+            $summary += '- :zap: Defender real-time scanning off'
+          } catch { Write-Warning "Defender real-time could not be disabled: $($_.Exception.Message)" }
+          try {
+            Add-MpPreference -ExclusionPath @($env:WORKSPACE_ROOT, 'C:\Program Files\HandBrake', 'C:\Program Files\MKVToolNix', 'C:\Program Files\DCP-o-matic 2', 'C:\Program Files\WinRAR') -ErrorAction Stop
+            Add-MpPreference -ExclusionProcess @('HandBrake.exe', 'HandBrakeCLI.exe', 'mkvmerge.exe', 'mkvtoolnix-gui.exe', 'dcpomatic2.exe', 'dcpomatic2_create.exe') -ErrorAction Stop
+            Write-Host '[OK] Defender exclusions added for the workspace and media tools.'
+          } catch { Write-Warning "Defender exclusions not applied: $($_.Exception.Message)" }
+
+          # --- 3) Free CPU/RAM/disk: stop background services nobody needs on a temporary encode box ---
+          $stopped = @()
+          foreach ($svc in 'wuauserv', 'UsoSvc', 'WSearch', 'SysMain', 'DiagTrack', 'WerSvc', 'MapsBroker', 'Spooler', 'TrkWks') {
+            try {
+              if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
+                Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+                Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+                $stopped += $svc
+              }
+            } catch { }
+          }
+          Write-Host "[OK] Stopped background services: $($stopped -join ', ')"
+          $summary += "- :zap: Stopped $($stopped.Count) background services (Windows Update, indexing, telemetry, print spooler...)"
+
+          # --- 4) Make foreground/background apps get CPU time quickly and keep RDP smooth ---
+          try {
+            Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name 'Win32PrioritySeparation' -Value 38 -Type DWord -Force
+            $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+            New-Item -Path $ts -Force | Out-Null
+            Set-ItemProperty -Path $ts -Name 'fNoRemoteDesktopWallpaper' -Value 1 -Type DWord -Force
+            Set-ItemProperty -Path $ts -Name 'ColorDepth' -Value 4 -Type DWord -Force
+            Write-Host '[OK] Scheduler tuned; RDP wallpaper off (lighter, snappier session).'
+          } catch { Write-Warning "Scheduler/RDP tuning: $($_.Exception.Message)" }
+
+          # --- 5) Report what this runner really has ---
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $logical = (Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+          $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+          Write-Host "[INFO] $($cpu.Name) | $logical logical processors | $ram GB RAM | max clock $($cpu.MaxClockSpeed) MHz"
+          $summary += "- :desktop_computer: **$logical** logical processors, **$ram GB** RAM (hardware limit of this runner type)"
+          $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host '[SUCCESS] Performance tuning complete'
 
       - name: Verify four-core runner allocation
         id: cpu_check
@@ -169,16 +272,156 @@ jobs:
           Write-Host 'RDP account AF created successfully.'
           Write-Host '[SUCCESS] RDP account verified'
 
+      - name: Remove Chrome/Firefox and prefetch installers (parallel)
+        id: cleanup
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          Write-Host '[START] Remove Chrome/Firefox and prefetch installers in parallel'
+          $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          $dl = $env:DOWNLOADS_DIR
+          New-Item -ItemType Directory -Path $dl -Force | Out-Null
+
+          function Split-Command {
+            param([string]$Raw)
+            if ($Raw -match '^\s*"([^"]+)"\s*(.*)$') { return @($Matches[1], $Matches[2]) }
+            if ($Raw -match '^\s*(.+?\.exe)\s*(.*)$') { return @($Matches[1], $Matches[2]) }
+            return $null
+          }
+
+          # ---- 1) Start all uninstallers in the background ----
+          Get-Process -Name 'chrome', 'firefox', 'GoogleUpdate' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $targets = @('Google Chrome', 'Mozilla Firefox', 'Mozilla Maintenance Service', 'Unity Hub', 'Epic Games Launcher')
+          $keys = @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
+          $entries = foreach ($key in $keys) { Get-ItemProperty -Path $key -ErrorAction SilentlyContinue }
+          $running = @()
+          foreach ($target in $targets) {
+            foreach ($entry in @($entries | Where-Object { $_.DisplayName -and $_.DisplayName -like "*$target*" } | Sort-Object UninstallString -Unique)) {
+              $raw = if ($entry.QuietUninstallString) { $entry.QuietUninstallString } else { $entry.UninstallString }
+              if (-not $raw) { Write-Warning "No uninstaller registered for $($entry.DisplayName)."; continue }
+              $parts = Split-Command $raw
+              if (-not $parts) { Write-Warning "Could not parse uninstall command for $($entry.DisplayName)."; continue }
+              $exe = $parts[0]; $arg = [string]$parts[1]
+              if ($exe -match '(?i)msiexec') {
+                $arg = $arg -replace '(?i)/I(?=\s*\{)', '/X'
+                if ($arg -notmatch '(?i)/qn|/quiet') { $arg = "$arg /qn /norestart".Trim() }
+              } elseif ($entry.DisplayName -like '*Chrome*') {
+                if ($arg -notmatch 'force-uninstall') { $arg = "$arg --force-uninstall".Trim() }
+              } elseif ($entry.DisplayName -like '*Firefox*' -or $entry.DisplayName -like '*Mozilla*') {
+                if ($arg -notmatch '(?i)(^|\s)/S(\s|$)') { $arg = "$arg /S".Trim() }
+              } elseif (-not $entry.QuietUninstallString -and $arg -notmatch '(?i)(^|\s)/S(\s|$)|/qn|/quiet') {
+                $arg = "$arg /S".Trim()
+              }
+              try {
+                $sp = @{ FilePath = $exe; PassThru = $true; WindowStyle = 'Hidden'; ErrorAction = 'Stop' }
+                if ($arg) { $sp.ArgumentList = $arg }
+                $proc = Start-Process @sp
+                $running += [pscustomobject]@{ Name = $entry.DisplayName; Proc = $proc }
+                Write-Host "[UNINSTALL] Started: $($entry.DisplayName)"
+              } catch { Write-Warning "Could not start uninstaller for $($entry.DisplayName): $($_.Exception.Message)" }
+            }
+          }
+          if (-not $running) { Write-Host '[INFO] No registered uninstallers found for the target apps.' }
+
+          # ---- 2) Work out what to download ----
+          $items = @()
+          $items += @{ Name = 'Tailscale'; Url = 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi'; Out = (Join-Path $dl 'tailscale.msi'); MinBytes = 5MB }
+          if (-not [string]::IsNullOrWhiteSpace($env:ESSENTIALS_ZIP_URL)) {
+            $items += @{ Name = 'Essentials ZIP'; Url = $env:ESSENTIALS_ZIP_URL; Out = (Join-Path $env:TOOLS_DIR 'Essentials.zip'); MinBytes = 100 }
+          }
+          $dn = (Get-Command dotnet.exe -ErrorAction SilentlyContinue).Source
+          if (-not $dn) { $dn = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe' }
+          $hasRuntime = (Test-Path $dn) -and [bool]((& $dn --list-runtimes 2>$null) -match 'Microsoft\.WindowsDesktop\.App 10\.')
+          if (-not $hasRuntime) {
+            $items += @{ Name = '.NET 10 Desktop Runtime'; Url = 'https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe'; Out = (Join-Path $dl 'dotnet-desktop-10.exe'); MinBytes = 20MB }
+          }
+          try {
+            $hdr = @('-H', 'Accept: application/vnd.github+json')
+            if ($env:GH_TOKEN) { $hdr += @('-H', "Authorization: Bearer $env:GH_TOKEN") }
+            $rel = ((& curl.exe -fsSL --max-time 20 -A $ua @hdr 'https://api.github.com/repos/HandBrake/HandBrake/releases/latest') -join "`n") | ConvertFrom-Json
+            $asset = $rel.assets | Where-Object { $_.name -match 'x86_64-Win_GUI\.exe$' } | Select-Object -First 1
+            if ($asset) { $items += @{ Name = 'HandBrake'; Url = $asset.browser_download_url; Out = (Join-Path $dl 'handbrake-setup.exe'); MinBytes = 10MB } }
+            else { Write-Warning 'HandBrake installer asset not found; Chocolatey fallback will be used.' }
+          } catch { Write-Warning "HandBrake lookup failed: $($_.Exception.Message)" }
+          try {
+            $list = ((& curl.exe -fsSL --max-time 20 -A $ua 'https://mkvtoolnix.download/windows/releases/') -join "`n")
+            $versions = [regex]::Matches($list, 'href="(\d+\.\d+(?:\.\d+)?)/"') | ForEach-Object { [version]$_.Groups[1].Value } | Sort-Object -Descending
+            if ($versions) {
+              $v = $versions[0].ToString()
+              $items += @{ Name = "MKVToolNix $v"; Url = "https://mkvtoolnix.download/windows/releases/$v/mkvtoolnix-64-bit-$v-setup.exe"; Out = (Join-Path $dl 'mkvtoolnix-setup.exe'); MinBytes = 10MB }
+            }
+          } catch { Write-Warning "MKVToolNix lookup failed: $($_.Exception.Message)" }
+          try {
+            $ver = '2.18.52'
+            $page = ((& curl.exe -fsSL --max-time 20 -A $ua 'https://dcpomatic.com/download') -join "`n")
+            if ($page -match 'id=windows-64&(?:amp;)?version=(\d+\.\d+\.\d+)') { $ver = $Matches[1] }
+            $items += @{ Name = "DCP-o-matic $ver"; Url = "https://dcpomatic.com/dl?id=windows-64&version=$ver"; Out = (Join-Path $dl 'dcpomatic-setup.exe'); MinBytes = 30MB }
+          } catch { Write-Warning "DCP-o-matic lookup failed: $($_.Exception.Message)" }
+
+          # ---- 3) Download everything at the same time ----
+          Write-Host "[DOWNLOAD] Fetching $($items.Count) files in parallel..."
+          $report = $items | ForEach-Object -Parallel {
+            $it = $_
+            $ok = $false
+            for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+              Remove-Item -LiteralPath $it.Out -Force -ErrorAction SilentlyContinue
+              & curl.exe -fL --connect-timeout 30 --max-time 1500 -sS -A $using:ua -o $it.Out $it.Url 2>&1 | Out-Null
+              $ok = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $it.Out) -and ((Get-Item -LiteralPath $it.Out).Length -ge $it.MinBytes)
+              if (-not $ok) { Start-Sleep -Seconds (4 * $i) }
+            }
+            if (-not $ok) { Remove-Item -LiteralPath $it.Out -Force -ErrorAction SilentlyContinue }
+            [pscustomobject]@{ Name = $it.Name; Ok = $ok }
+          } -ThrottleLimit 6
+          foreach ($r in $report) {
+            if ($r.Ok) { Write-Host "[OK] Downloaded $($r.Name)" } else { Write-Warning "[FAILED] Could not prefetch $($r.Name); the step that needs it will retry or use a fallback." }
+          }
+
+          # ---- 4) Wait for the uninstallers, then tidy up ----
+          foreach ($u in $running) {
+            try {
+              if (-not $u.Proc.WaitForExit(150000)) {
+                Write-Warning "Uninstaller for $($u.Name) timed out; stopping it."
+                Stop-Process -Id $u.Proc.Id -Force -ErrorAction SilentlyContinue
+              } else { Write-Host "[DONE] Uninstall finished: $($u.Name) (exit $($u.Proc.ExitCode))" }
+            } catch { }
+          }
+          $leftovers = @('C:\Program Files\Google\Chrome', 'C:\Program Files (x86)\Google\Chrome', 'C:\Program Files\Mozilla Firefox', 'C:\Program Files (x86)\Mozilla Firefox')
+          foreach ($p in $leftovers) { if (Test-Path $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } }
+          Get-ChildItem -LiteralPath 'C:\Users\Public\Desktop', 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs' -Filter '*.lnk' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match 'Chrome|Firefox' } | Remove-Item -Force -ErrorAction SilentlyContinue
+          $chromeGone  = -not ((Test-Path 'C:\Program Files\Google\Chrome') -or (Test-Path 'C:\Program Files (x86)\Google\Chrome'))
+          $firefoxGone = -not ((Test-Path 'C:\Program Files\Mozilla Firefox') -or (Test-Path 'C:\Program Files (x86)\Mozilla Firefox'))
+          if ($chromeGone)  { Write-Host '[SUCCESS] Google Chrome removed.' }  else { Write-Warning '[WARNING] Google Chrome files are still present.' }
+          if ($firefoxGone) { Write-Host '[SUCCESS] Mozilla Firefox removed.' } else { Write-Warning '[WARNING] Mozilla Firefox files are still present.' }
+
+          $failed = @($report | Where-Object { -not $_.Ok } | ForEach-Object { $_.Name }) -join ', '
+          @"
+          ## Cleanup and prefetch
+          - $(if ($chromeGone) { ':white_check_mark:' } else { ':x:' }) **Google Chrome** removed
+          - $(if ($firefoxGone) { ':white_check_mark:' } else { ':x:' }) **Mozilla Firefox** removed
+          - :package: Prefetched $(@($report | Where-Object { $_.Ok }).Count) of $($items.Count) downloads in $([math]::Round($sw.Elapsed.TotalSeconds))s$(if ($failed) { " (retry later: $failed)" })
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host "[SUCCESS] Cleanup and prefetch finished in $([math]::Round($sw.Elapsed.TotalSeconds))s"
+
       - name: Install Tailscale
         id: tailscale_install
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) { Write-Warning 'TAILSCALE_AUTH_KEY is not available to this job; interactive browser login will be used.' }
           Write-Host '[START] Install Tailscale'
-          $installer = Join-Path $env:TEMP 'tailscale-setup.msi'
-          $downloadLog = & curl.exe -fL --retry 2 --connect-timeout 20 --max-time 300 -sS -o $installer 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' 2>&1
-          if ($LASTEXITCODE -ne 0) { throw "Tailscale download failed (curl exit $LASTEXITCODE): $downloadLog" }
+          $installer = Join-Path $env:DOWNLOADS_DIR 'tailscale.msi'
+          if (-not (Test-Path $installer) -or (Get-Item $installer).Length -lt 5MB) {
+            Write-Host '[INFO] Prefetched Tailscale installer missing; downloading now.'
+            New-Item -ItemType Directory -Path (Split-Path $installer) -Force | Out-Null
+            $downloadLog = & curl.exe -fL --retry 2 --connect-timeout 20 --max-time 300 -sS -o $installer 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Tailscale download failed (curl exit $LASTEXITCODE): $downloadLog" }
+          }
           $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$installer`"", '/qn', '/norestart') -Wait -PassThru
           Remove-Item $installer -Force -ErrorAction SilentlyContinue
           if ($process.ExitCode -notin @(0, 3010)) { throw "Tailscale installer failed: $($process.ExitCode)" }
@@ -255,6 +498,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           Write-Host '[START] Download and extract essentials ZIP'
           if ([string]::IsNullOrWhiteSpace($env:ESSENTIALS_ZIP_URL)) {
             Write-Warning '[SKIPPED] ESSENTIALS_ZIP_URL secret is missing; ZIP download skipped.'
@@ -263,39 +507,53 @@ jobs:
             $zipPath = Join-Path $toolsDir 'Essentials.zip'
             $extractDir = Join-Path $toolsDir 'Extracted'
             New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
-            $curlOutput = & curl.exe -fL --retry 2 --connect-timeout 20 --max-time 900 -sS -o $zipPath $env:ESSENTIALS_ZIP_URL 2>&1
-            if ($LASTEXITCODE -ne 0) { throw "Essentials ZIP download failed (curl exit $LASTEXITCODE): $curlOutput" }
+            if ((Test-Path $zipPath) -and (Get-Item $zipPath).Length -ge 100) {
+              Write-Host '[INFO] Using the ZIP that was prefetched in parallel.'
+            } else {
+              Write-Host '[INFO] Prefetched ZIP missing; downloading now.'
+              $curlOutput = & curl.exe -fL --retry 2 --connect-timeout 20 --max-time 1500 -sS -o $zipPath $env:ESSENTIALS_ZIP_URL 2>&1
+              if ($LASTEXITCODE -ne 0) { throw "Essentials ZIP download failed (curl exit $LASTEXITCODE): $curlOutput" }
+            }
             if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -lt 100) { throw 'ZIP download failed or returned an invalid/empty file.' }
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
             try { if ($archive.Entries.Count -eq 0) { throw 'The downloaded ZIP is empty.' } } finally { $archive.Dispose() }
             if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
-            Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
-            Write-Host "Extracted ZIP to $extractDir"
-            Get-ChildItem -LiteralPath $extractDir -Recurse -File | Select-Object FullName, Length, Extension | Format-Table -AutoSize
-            Write-Host 'ZIP contents will be kept extracted; no applications will be installed.'
+            New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+
+            # 7-Zip (preinstalled on the runner) is far faster than Expand-Archive.
+            $sevenZip = @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $extracted = $false
+            if ($sevenZip) {
+              & $sevenZip x $zipPath "-o$extractDir" -y -aoa -bso0 -bsp0 | Out-Null
+              $extracted = ($LASTEXITCODE -eq 0)
+              if (-not $extracted) { Write-Warning "7-Zip exited with $LASTEXITCODE; falling back to Expand-Archive." }
+            }
+            if (-not $extracted) { Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force }
+
+            $files = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File)
+            $sizeMB = [math]::Round((($files | Measure-Object -Property Length -Sum).Sum) / 1MB, 1)
+            Write-Host "Extracted $($files.Count) files ($sizeMB MB) to $extractDir"
+            Get-ChildItem -LiteralPath $extractDir | Select-Object Name, Length | Format-Table -AutoSize
+            Write-Host 'ZIP contents will be kept extracted; no applications will be installed from it.'
             Write-Host '[SUCCESS] ZIP downloaded, validated and extracted.'
           }
 
-      - name: Install HandBrake, MKVToolNix and DCP-o-matic
+      - name: Install HandBrake, MKVToolNix, DCP-o-matic and WinRAR (parallel)
         id: media_apps
         shell: pwsh
         continue-on-error: true
         timeout-minutes: 25
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Continue'
           $ProgressPreference = 'SilentlyContinue'
-          Write-Host '[START] Install HandBrake, MKVToolNix and DCP-o-matic'
-
-          $tmp = Join-Path $env:TEMP 'media-installers'
-          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-          $results = [ordered]@{}
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          Write-Host '[START] Install HandBrake, MKVToolNix, DCP-o-matic and WinRAR (parallel)'
+          $dl = $env:DOWNLOADS_DIR
           $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          $results = [ordered]@{}
           $choco = (Get-Command choco.exe -ErrorAction SilentlyContinue).Source
           if (-not $choco -and (Test-Path 'C:\ProgramData\chocolatey\bin\choco.exe')) { $choco = 'C:\ProgramData\chocolatey\bin\choco.exe' }
-          if ($choco) { Write-Host "[INFO] Chocolatey found: $choco" } else { Write-Warning '[INFO] Chocolatey not found; direct downloads will be used.' }
 
           function Find-Exe {
             param([string]$Name, [string[]]$Dirs)
@@ -312,45 +570,109 @@ jobs:
           }
 
           function Wait-ForExe {
-            param([string]$Name, [string[]]$Dirs, [int]$Seconds = 90)
+            param([string]$Name, [string[]]$Dirs, [int]$Seconds = 20)
             $end = (Get-Date).AddSeconds($Seconds)
             do {
               $found = Find-Exe -Name $Name -Dirs $Dirs
               if ($found) { return $found }
-              Start-Sleep -Seconds 5
+              Start-Sleep -Seconds 3
             } while ((Get-Date) -lt $end)
             return $null
           }
 
-          function Get-Download {
-            param([string]$Url, [string]$Out, [int]$MinMB = 1)
-            for ($i = 1; $i -le 3; $i++) {
-              Remove-Item $Out -Force -ErrorAction SilentlyContinue
-              & curl.exe -fL --retry 2 --connect-timeout 30 --max-time 900 -sS -A $ua -o $Out $Url 2>&1 | Out-Host
-              if ($LASTEXITCODE -eq 0 -and (Test-Path $Out) -and (Get-Item $Out).Length -ge ($MinMB * 1MB)) { return $true }
-              Write-Warning "[RETRY] Download attempt $i failed: $Url"
-              Start-Sleep -Seconds (5 * $i)
-            }
-            return $false
+          function Test-Dotnet10 {
+            $dn = (Get-Command dotnet.exe -ErrorAction SilentlyContinue).Source
+            if (-not $dn) { $dn = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe' }
+            if (-not (Test-Path $dn)) { return $false }
+            return [bool]((& $dn --list-runtimes 2>$null) -match 'Microsoft\.WindowsDesktop\.App 10\.')
           }
 
           function Invoke-Choco {
             param([string]$Package)
             if (-not $choco) { return $false }
-            for ($i = 1; $i -le 3; $i++) {
+            for ($i = 1; $i -le 2; $i++) {
               & $choco install $Package -y --no-progress --limit-output 2>&1 | Out-Host
               if ($LASTEXITCODE -in 0, 1641, 3010) { return $true }
-              Write-Warning "[RETRY] choco install $Package failed (exit $LASTEXITCODE), attempt $i."
-              Start-Sleep -Seconds 10
+              Start-Sleep -Seconds 8
             }
             return $false
           }
 
-          function Invoke-Silent {
-            param([string]$File, [string[]]$ArgList)
-            $proc = Start-Process -FilePath $File -ArgumentList $ArgList -Wait -PassThru
-            Write-Host "[INFO] $(Split-Path $File -Leaf) exit code $($proc.ExitCode)"
-            return ($proc.ExitCode -in 0, 1641, 3010)
+          function Test-Installer {
+            param([string]$Path, [int]$MinMB = 1)
+            if (-not (Test-Path -LiteralPath $Path)) { return $false }
+            if ((Get-Item -LiteralPath $Path).Length -lt ($MinMB * 1MB)) { return $false }
+            $fs = [IO.File]::OpenRead($Path)
+            try { $b = New-Object byte[] 2; [void]$fs.Read($b, 0, 2) } finally { $fs.Dispose() }
+            return ($b[0] -eq 0x4D -and $b[1] -eq 0x5A)   # real Windows .exe, not an HTML error page
+          }
+
+          function Get-Download {
+            param([string]$Url, [string]$Out, [int]$MinMB = 1, [int]$Tries = 3)
+            for ($i = 1; $i -le $Tries; $i++) {
+              Remove-Item $Out -Force -ErrorAction SilentlyContinue
+              & curl.exe -fL --connect-timeout 30 --max-time 900 -sS -A $ua -o $Out $Url 2>&1 | Out-Null
+              if ($LASTEXITCODE -eq 0 -and (Test-Installer -Path $Out -MinMB $MinMB)) { return $true }
+              Start-Sleep -Seconds (4 * $i)
+            }
+            Remove-Item $Out -Force -ErrorAction SilentlyContinue
+            return $false
+          }
+
+          function Get-FromRelease {
+            param([string]$Pattern, [string]$Out, [int]$MinMB = 1)
+            if (-not $Pattern -or -not (Get-Command gh.exe -ErrorAction SilentlyContinue)) { return $false }
+            Write-Host "[TRY] Release 'tools' of $env:GITHUB_REPOSITORY, asset $Pattern"
+            Remove-Item $Out -Force -ErrorAction SilentlyContinue
+            & gh.exe release download tools --repo $env:GITHUB_REPOSITORY --pattern $Pattern --output $Out --clobber 2>&1 | Out-Host
+            if ($LASTEXITCODE -eq 0 -and (Test-Installer -Path $Out -MinMB $MinMB)) { Write-Host '[OK] Got installer from your repo release.'; return $true }
+            Write-Warning "[RELEASE FAILED] No usable '$Pattern' asset in release 'tools'."
+            Remove-Item $Out -Force -ErrorAction SilentlyContinue
+            return $false
+          }
+
+          function Get-FromMirrors {
+            param([string[]]$Urls, [string]$Out, [int]$MinMB = 1)
+            foreach ($u in ($Urls | Where-Object { $_ } | Select-Object -Unique)) {
+              Write-Host "[TRY] $u"
+              if (Get-Download -Url $u -Out $Out -MinMB $MinMB -Tries 2) { Write-Host "[OK] Downloaded from $u"; return $true }
+              Write-Warning "[MIRROR FAILED] $u"
+            }
+            return $false
+          }
+
+          function Get-DcpUrls {
+            $vers = @()
+            foreach ($h in @('https://dcpomatic.com', 'https://www.dcpomatic.com')) {
+              try {
+                $page = ((& curl.exe -fsSL --max-time 20 -A $ua "$h/download") -join "`n")
+                if ($page -match 'id=windows-64&(?:amp;)?version=(\d+\.\d+\.\d+)') { $vers += $Matches[1]; break }
+              } catch { }
+            }
+            $vers += @('2.18.52', '2.18.43', '2.18.10', '2.16.86')   # known releases, newest first
+            $urls = @()
+            if ($env:DCPOMATIC_MIRROR_URL) { $urls += $env:DCPOMATIC_MIRROR_URL }
+            foreach ($v in ($vers | Select-Object -Unique)) {
+              foreach ($h in @('https://dcpomatic.com', 'https://www.dcpomatic.com')) {
+                $urls += "$h/dl?id=windows-64&version=$v"
+                $urls += "$h/dl.php?id=windows-64&version=$v"
+              }
+            }
+            return $urls
+          }
+
+          function Get-WinRarUrls {
+            $urls = @()
+            try {
+              $page = ((& curl.exe -fsSL --max-time 20 -A $ua 'https://www.rarlab.com/download.htm') -join "`n")
+              $m = [regex]::Match($page, '/rar/winrar-x64-(\d+)\.exe')
+              if ($m.Success) { $urls += "https://www.rarlab.com/rar/winrar-x64-$($m.Groups[1].Value).exe" }
+            } catch { }
+            foreach ($v in @('721', '720', '713', '712', '711', '710')) {
+              $urls += "https://www.rarlab.com/rar/winrar-x64-$v.exe"
+              $urls += "https://www.win-rar.com/fileadmin/winrar-versions/winrar/winrar-x64-$v.exe"
+            }
+            return $urls
           }
 
           function New-DesktopShortcut {
@@ -366,155 +688,133 @@ jobs:
             } catch { Write-Warning "Could not create shortcut for ${Name}: $($_.Exception.Message)" }
           }
 
-          # ---------- .NET 10 Desktop Runtime (required by HandBrake 1.11+) ----------
-          try {
-            $dn = (Get-Command dotnet.exe -ErrorAction SilentlyContinue).Source
-            if (-not $dn) { $dn = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe' }
-            $hasRuntime = (Test-Path $dn) -and [bool]((& $dn --list-runtimes 2>$null) -match 'Microsoft\.WindowsDesktop\.App 10\.')
-            if ($hasRuntime) { Write-Host '[OK] .NET 10 Desktop Runtime already present.' }
-            else {
-              Write-Host '[INSTALL] .NET 10 Desktop Runtime'
-              $ok = (Invoke-Choco 'dotnet-10.0-desktopruntime') -or (Invoke-Choco 'dotnet-desktopruntime')
-              if (-not $ok) {
-                $dotnetExe = Join-Path $tmp 'windowsdesktop-runtime-10.exe'
-                if (Get-Download -Url 'https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe' -Out $dotnetExe -MinMB 20) {
-                  $ok = Invoke-Silent -File $dotnetExe -ArgList @('/install', '/quiet', '/norestart')
+          $apps = @(
+            @{ Name = 'HandBrake';    File = 'handbrake-setup.exe';  Exe = 'HandBrake.exe';       Dirs = @('HandBrake*');    Choco = 'handbrake';   Link = 'HandBrake';      Keyword = 'HandBrake' },
+            @{ Name = 'MKVToolNix';   File = 'mkvtoolnix-setup.exe'; Exe = 'mkvtoolnix-gui.exe';  Dirs = @('MKVToolNix*');   Choco = 'mkvtoolnix';  Link = 'MKVToolNix GUI'; Keyword = 'MKVToolNix' },
+            @{ Name = 'DCP-o-matic';  File = 'dcpomatic-setup.exe';  Exe = 'dcpomatic2.exe';      Dirs = @('DCP-o-matic*');  Choco = $null;        Link = 'DCP-o-matic';    Keyword = 'DCP-o-matic'; Urls = { Get-DcpUrls };    MinMB = 30; Release = 'DCP-o-matic*.exe' },
+            @{ Name = 'WinRAR';       File = 'winrar-setup.exe';     Exe = 'WinRAR.exe';          Dirs = @('WinRAR*');       Choco = 'winrar';      Link = 'WinRAR';         Keyword = 'WinRAR';      Urls = { Get-WinRarUrls }; MinMB = 2; Release = 'winrar*.exe' }
+          )
+
+          # ---- Use the installers that came inside the essentials ZIP (identified by CONTENT, not by file name) ----
+          $sevenZip = @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $ident = @{
+            'HandBrake'   = @{ Match = 'HandBrake';          Inside = 'HandBrake\.exe' }
+            'MKVToolNix'  = @{ Match = 'MKVToolNix';         Inside = 'mkvtoolnix-gui\.exe' }
+            'DCP-o-matic' = @{ Match = 'DCP-o-matic|dcpomatic'; Inside = 'dcpomatic2\.exe' }
+            'WinRAR'      = @{ Match = 'WinRAR|RARLAB';      Inside = 'WinRAR\.exe' }
+          }
+          $script:localMap = $null
+
+          function Initialize-LocalMap {
+            $script:localMap = @{}
+            $cands = @()
+            foreach ($root in @((Join-Path $env:TOOLS_DIR 'Extracted'), $env:TOOLS_DIR)) {
+              if (Test-Path $root) { $cands += @(Get-ChildItem -LiteralPath $root -Filter *.exe -File -Recurse -ErrorAction SilentlyContinue) }
+            }
+            $cands = @($cands | Sort-Object FullName -Unique | Where-Object { $_.Length -ge 1MB })
+            Write-Host "[LOCAL] $($cands.Count) installer candidate(s) found in the tools folder."
+            foreach ($f in $cands) {
+              $who = $null
+              $vi = $f.VersionInfo
+              $text = "$($vi.ProductName) $($vi.FileDescription) $($vi.OriginalFilename) $($vi.InternalName)"
+              foreach ($n in $ident.Keys) { if (-not $who -and $text -match $ident[$n].Match) { $who = $n } }
+              $how = 'version info'
+              if (-not $who -and $sevenZip) {
+                $list = (& $sevenZip l -- $f.FullName 2>$null | Out-String)
+                foreach ($n in $ident.Keys) { if (-not $who -and $list -match $ident[$n].Inside) { $who = $n } }
+                $how = 'installer contents'
+              }
+              if (-not $who) {
+                foreach ($n in $ident.Keys) { if (-not $who -and $f.Name -match $ident[$n].Match) { $who = $n } }
+                $how = 'file name (last resort)'
+              }
+              if ($who) {
+                Write-Host "[LOCAL] $($f.Name) is $who (identified by $how)"
+                if (-not $script:localMap.ContainsKey($who)) { $script:localMap[$who] = $f.FullName }
+              } else { Write-Host "[LOCAL] $($f.Name): not one of the apps to install, ignored." }
+            }
+          }
+
+          function Find-LocalInstaller {
+            param([string]$Name)
+            if ($null -eq $script:localMap) { Initialize-LocalMap }
+            return $script:localMap[$Name]
+          }
+
+          # ---- Start every installer at once (NSIS installers and the .NET bundle do not conflict) ----
+          $procs = @()
+          $dotnetFile = Join-Path $dl 'dotnet-desktop-10.exe'
+          if (-not (Test-Dotnet10) -and (Test-Path $dotnetFile)) {
+            Write-Host '[INSTALL] .NET 10 Desktop Runtime'
+            $procs += [pscustomobject]@{ Name = '.NET 10 Desktop Runtime'; Proc = (Start-Process -FilePath $dotnetFile -ArgumentList '/install /quiet /norestart' -PassThru) }
+          }
+          foreach ($app in $apps) {
+            if (Find-Exe -Name $app.Exe -Dirs $app.Dirs) { Write-Host "[OK] $($app.Name) already installed."; continue }
+            $file = Join-Path $dl $app.File
+            $local = Find-LocalInstaller -Name $app.Name
+            if ($local) { Write-Host "[LOCAL] Using the installer from the tools folder for $($app.Name): $local"; $file = $local }
+            if ((Test-Path $file) -and (Get-Item $file).Length -ge 1MB) {
+              Write-Host "[INSTALL] $($app.Name)"
+              $procs += [pscustomobject]@{ Name = $app.Name; Proc = (Start-Process -FilePath $file -ArgumentList '/S' -PassThru) }
+            } else { Write-Warning "[INFO] $($app.Name) installer not found in tools folder or prefetched; using fallback." }
+          }
+
+          # ---- Wait for all of them (5 minute cap) ----
+          $cap = (Get-Date).AddSeconds(300)
+          foreach ($p in $procs) {
+            try {
+              $msLeft = [int][math]::Max(1000, ($cap - (Get-Date)).TotalMilliseconds)
+              if ($p.Proc.WaitForExit($msLeft)) { Write-Host "[DONE] $($p.Name) installer finished (exit $($p.Proc.ExitCode))." }
+              else { Write-Warning "$($p.Name) installer is taking too long; stopping it."; Stop-Process -Id $p.Proc.Id -Force -ErrorAction SilentlyContinue }
+            } catch { }
+          }
+
+          # ---- Verify, with fallbacks only for what is missing ----
+          foreach ($app in $apps) {
+            try {
+              $exe = Wait-ForExe -Name $app.Exe -Dirs $app.Dirs -Seconds 20
+              if (-not $exe -and $app.Choco -and -not $app.Urls) {
+                Write-Host "[FALLBACK] Installing $($app.Name) with Chocolatey"
+                [void](Invoke-Choco $app.Choco)
+                $exe = Wait-ForExe -Name $app.Exe -Dirs $app.Dirs -Seconds 20
+              }
+              if (-not $exe -and $app.Urls) {
+                Write-Host "[FALLBACK] Trying your repo release, then mirrors, for $($app.Name)"
+                $f = Join-Path $dl ('{0}-retry.exe' -f $app.Name.ToLower())
+                if ((Get-FromRelease -Pattern $app.Release -Out $f -MinMB $app.MinMB) -or (Get-FromMirrors -Urls @(& $app.Urls) -Out $f -MinMB $app.MinMB)) {
+                  $pr = Start-Process -FilePath $f -ArgumentList '/S' -PassThru
+                  if (-not $pr.WaitForExit(240000)) { Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue }
+                  $exe = Wait-ForExe -Name $app.Exe -Dirs $app.Dirs -Seconds 30
                 }
               }
-              $dn = (Get-Command dotnet.exe -ErrorAction SilentlyContinue).Source
-              if (-not $dn) { $dn = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe' }
-              $hasRuntime = (Test-Path $dn) -and [bool]((& $dn --list-runtimes 2>$null) -match 'Microsoft\.WindowsDesktop\.App 10\.')
-              if ($hasRuntime) { Write-Host '[OK] .NET 10 Desktop Runtime installed.' } else { Write-Warning '[WARNING] .NET 10 Desktop Runtime could not be verified; HandBrake may prompt to install it.' }
-              $results['.NET 10 Desktop Runtime'] = if ($hasRuntime) { 'Installed' } else { 'Not verified' }
-            }
-          } catch { Write-Warning ".NET runtime step error: $($_.Exception.Message)"; $results['.NET 10 Desktop Runtime'] = 'Error' }
-
-          # ---------- HandBrake ----------
-          try {
-            $hb = Find-Exe -Name 'HandBrake.exe' -Dirs @('HandBrake*')
-            if (-not $hb) {
-              Write-Host '[INSTALL] HandBrake (Chocolatey)'
-              [void](Invoke-Choco 'handbrake')
-              $hb = Wait-ForExe -Name 'HandBrake.exe' -Dirs @('HandBrake*') -Seconds 30
-            }
-            if (-not $hb) {
-              Write-Host '[INSTALL] HandBrake (GitHub release fallback)'
-              $headers = @('-H', 'Accept: application/vnd.github+json')
-              if ($env:GH_TOKEN) { $headers += @('-H', "Authorization: Bearer $env:GH_TOKEN") }
-              $json = ((& curl.exe -fsSL -A $ua @headers 'https://api.github.com/repos/HandBrake/HandBrake/releases/latest') -join "`n") | ConvertFrom-Json
-              $exeAsset = $json.assets | Where-Object { $_.name -match 'x86_64-Win_GUI\.exe$' } | Select-Object -First 1
-              $zipAsset = $json.assets | Where-Object { $_.name -match 'x86_64-Win_GUI\.zip$' } | Select-Object -First 1
-              if ($exeAsset) {
-                $f = Join-Path $tmp $exeAsset.name
-                if (Get-Download -Url $exeAsset.browser_download_url -Out $f -MinMB 10) { [void](Invoke-Silent -File $f -ArgList @('/S')) }
+              if (-not $exe -and $app.Choco -and $app.Urls) {
+                Write-Host "[FALLBACK] Installing $($app.Name) with Chocolatey (after mirrors)"
+                [void](Invoke-Choco $app.Choco)
+                $exe = Wait-ForExe -Name $app.Exe -Dirs $app.Dirs -Seconds 20
               }
-              $hb = Wait-ForExe -Name 'HandBrake.exe' -Dirs @('HandBrake*') -Seconds 60
-              if (-not $hb -and $zipAsset) {
-                $f = Join-Path $tmp $zipAsset.name
-                if (Get-Download -Url $zipAsset.browser_download_url -Out $f -MinMB 10) {
-                  $dest = Join-Path $env:ProgramFiles 'HandBrake'
-                  New-Item -ItemType Directory -Path $dest -Force | Out-Null
-                  Expand-Archive -LiteralPath $f -DestinationPath $dest -Force
-                  $hb = Find-Exe -Name 'HandBrake.exe' -Dirs @('HandBrake*')
-                }
-              }
-            }
-            if ($hb) { Write-Host "[SUCCESS] HandBrake ready: $hb"; New-DesktopShortcut -Name 'HandBrake' -Target $hb -Keyword 'HandBrake'; $results['HandBrake'] = "Installed ($hb)" }
-            else { Write-Warning '[FAILED] HandBrake could not be installed.'; $results['HandBrake'] = 'FAILED' }
-          } catch { Write-Warning "HandBrake step error: $($_.Exception.Message)"; $results['HandBrake'] = 'Error' }
+              if ($exe) {
+                Write-Host "[SUCCESS] $($app.Name) ready: $exe"
+                New-DesktopShortcut -Name $app.Link -Target $exe -Keyword $app.Keyword
+                $results[$app.Name] = "Installed ($exe)"
+              } else { Write-Warning "[FAILED] $($app.Name) could not be installed."; $results[$app.Name] = 'FAILED' }
+            } catch { Write-Warning "$($app.Name) error: $($_.Exception.Message)"; $results[$app.Name] = 'Error' }
+          }
 
-          # ---------- MKVToolNix ----------
-          try {
-            $mkv = Find-Exe -Name 'mkvtoolnix-gui.exe' -Dirs @('MKVToolNix*')
-            if (-not $mkv) {
-              Write-Host '[INSTALL] MKVToolNix (Chocolatey)'
-              [void](Invoke-Choco 'mkvtoolnix')
-              $mkv = Wait-ForExe -Name 'mkvtoolnix-gui.exe' -Dirs @('MKVToolNix*') -Seconds 30
-            }
-            if (-not $mkv) {
-              Write-Host '[INSTALL] MKVToolNix (official download fallback)'
-              $list = ((& curl.exe -fsSL -A $ua 'https://mkvtoolnix.download/windows/releases/') -join "`n")
-              $versions = [regex]::Matches($list, 'href="(\d+\.\d+(?:\.\d+)?)/"') | ForEach-Object { [version]$_.Groups[1].Value } | Sort-Object -Descending
-              if ($versions) {
-                $v = $versions[0].ToString()
-                $f = Join-Path $tmp "mkvtoolnix-$v-setup.exe"
-                if (Get-Download -Url "https://mkvtoolnix.download/windows/releases/$v/mkvtoolnix-64-bit-$v-setup.exe" -Out $f -MinMB 10) { [void](Invoke-Silent -File $f -ArgList @('/S')) }
-              }
-              $mkv = Wait-ForExe -Name 'mkvtoolnix-gui.exe' -Dirs @('MKVToolNix*') -Seconds 60
-            }
-            if ($mkv) { Write-Host "[SUCCESS] MKVToolNix ready: $mkv"; New-DesktopShortcut -Name 'MKVToolNix GUI' -Target $mkv -Keyword 'MKVToolNix'; $results['MKVToolNix'] = "Installed ($mkv)" }
-            else { Write-Warning '[FAILED] MKVToolNix could not be installed.'; $results['MKVToolNix'] = 'FAILED' }
-          } catch { Write-Warning "MKVToolNix step error: $($_.Exception.Message)"; $results['MKVToolNix'] = 'Error' }
+          if (-not (Test-Dotnet10)) {
+            Write-Host '[FALLBACK] Installing .NET 10 Desktop Runtime with Chocolatey'
+            if (-not (Invoke-Choco 'dotnet-10.0-desktopruntime')) { [void](Invoke-Choco 'dotnet-desktopruntime') }
+          }
+          $results['.NET 10 Desktop Runtime'] = if (Test-Dotnet10) { 'Installed (needed by HandBrake)' } else { 'Not verified' }
 
-          # ---------- DCP-o-matic ----------
-          try {
-            $dcp = Find-Exe -Name 'dcpomatic2.exe' -Dirs @('DCP-o-matic*')
-            if (-not $dcp) {
-              Write-Host '[INSTALL] DCP-o-matic (official installer)'
-              $ver = '2.18.52'
-              try {
-                $page = ((& curl.exe -fsSL --max-time 30 -A $ua 'https://dcpomatic.com/download') -join "`n")
-                if ($page -match 'id=windows-64&(?:amp;)?version=(\d+\.\d+\.\d+)') { $ver = $Matches[1] }
-              } catch { Write-Warning 'Could not read latest DCP-o-matic version; using fallback version.' }
-              Write-Host "[INFO] DCP-o-matic version: $ver"
-              $f = Join-Path $tmp "dcpomatic-$ver-64bit.exe"
-              if (Get-Download -Url "https://dcpomatic.com/dl?id=windows-64&version=$ver" -Out $f -MinMB 30) {
-                [void](Invoke-Silent -File $f -ArgList @('/S'))
-              }
-              $dcp = Wait-ForExe -Name 'dcpomatic2.exe' -Dirs @('DCP-o-matic*') -Seconds 120
-            }
-            if ($dcp) { Write-Host "[SUCCESS] DCP-o-matic ready: $dcp"; New-DesktopShortcut -Name 'DCP-o-matic' -Target $dcp -Keyword 'DCP-o-matic'; $results['DCP-o-matic'] = "Installed ($dcp)" }
-            else { Write-Warning '[FAILED] DCP-o-matic could not be installed.'; $results['DCP-o-matic'] = 'FAILED' }
-          } catch { Write-Warning "DCP-o-matic step error: $($_.Exception.Message)"; $results['DCP-o-matic'] = 'Error' }
-
-          # ---------- Summary (never fails the job) ----------
-          Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $dl '*-setup.exe'), (Join-Path $dl '*-retry.exe'), $dotnetFile -Force -ErrorAction SilentlyContinue
           "## Preinstalled apps" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           foreach ($name in $results.Keys) {
             $icon = if ($results[$name] -like 'Installed*') { ':white_check_mark:' } else { ':x:' }
             "- $icon **${name}:** $($results[$name])" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             Write-Host "[RESULT] $name -> $($results[$name])"
           }
-          Write-Host '[DONE] App installation pass finished.'
+          Write-Host "[DONE] App installation finished in $([math]::Round($sw.Elapsed.TotalSeconds))s"
           exit 0
-
-      - name: Clean optional game launchers and temporary clutter
-        id: cleanup
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          Write-Host '[START] Remove unnecessary consumer apps and game launchers; preserve Windows and GitHub runner components.'
-          # Skip broad all-users Appx/provisioned-package sweeps: they can take several minutes
-          # and are not required for RDP/media encoding. Remove only the two requested launchers below.
-          $targets = @('Unity Hub', 'Epic Games Launcher')
-          $uninstallKeys = @(
-            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
-          )
-          $entries = foreach ($key in $uninstallKeys) { Get-ItemProperty -Path $key -ErrorAction SilentlyContinue }
-          foreach ($target in $targets) {
-            $matches = @($entries | Where-Object { $_.DisplayName -and $_.DisplayName -like "*$target*" })
-            if (-not $matches) { Write-Host "[INFO] $target not installed; nothing to remove."; continue }
-            foreach ($entry in $matches) {
-              Write-Host "[INFO] Uninstalling $($entry.DisplayName)"
-              $quiet = $entry.QuietUninstallString
-              $uninstall = if ($quiet) { $quiet } else { $entry.UninstallString }
-              if (-not $uninstall) { Write-Warning "No uninstaller registered for $($entry.DisplayName); leaving it in place."; continue }
-              try {
-                if ($uninstall -match '(?i)msiexec(\.exe)?') {
-                  $args = $uninstall -replace '(?i)/I(?=[{])', '/X'
-                  if ($args -notmatch '(?i)/qn|/quiet') { $args += ' /qn /norestart' }
-                  $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', $args) -Wait -PassThru
-                } else {
-                  $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', $uninstall) -Wait -PassThru
-                }
-                if ($proc.ExitCode -notin @(0, 1605, 1614, 3010)) { Write-Warning "Uninstaller exit code $($proc.ExitCode) for $($entry.DisplayName)." }
-                else { Write-Host "[SUCCESS] Uninstall command completed for $($entry.DisplayName) (exit $($proc.ExitCode))." }
-              } catch { Write-Warning "Could not uninstall $($entry.DisplayName): $($_.Exception.Message)" }
-            }
-          }
-          Write-Host '[SUCCESS] Optional app cleanup pass completed. Windows system components, temporary runner files and GitHub runner dependencies were preserved.'
 
       - name: Verify RDP listener
         id: rdp_verify
@@ -548,7 +848,7 @@ jobs:
           Write-Host "RDP IP: $env:TAILSCALE_IP"
           Write-Host 'RDP Username: AF'
           Write-Host "RDP Password: $env:RDP_PASSWORD"
-          Write-Host "Scheduled stop: $env:RDP_DEADLINE"
+          Write-Host "Runner stops at: $env:RDP_DEADLINE_HUMAN"
           Write-Host '=============================================================='
           @"
           ## Final RDP connection details
@@ -556,9 +856,98 @@ jobs:
           - **Username:** ``AF``
           - **Password:** GitHub masks secret values in logs and summaries. Retrieve it from the Actions secret named ``RDP_PASSWORD``.
           - **Upload watch folder:** ``$env:UPLOAD_DIR``
-          - **Scheduled stop:** ``$env:RDP_DEADLINE``
+          - **Runner stops at:** **$env:RDP_DEADLINE_HUMAN**
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           Write-Host '[SUCCESS] RDP details published; GitHub masks the password value.'
+
+      - name: Create on-screen runner timer
+        id: screen_timer
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host '[START] Create on-screen runner timer'
+          if ([string]::IsNullOrWhiteSpace($env:RDP_DEADLINE)) { throw 'RDP_DEADLINE is not set.' }
+          $dir = 'C:\ProgramData\RDPTimer'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $script = @'
+          param([int]$Warn = 0)
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $deadline = [DateTime]::Parse('__DEADLINE__', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+
+          if ($Warn -gt 0) {
+            [void][System.Windows.Forms.MessageBox]::Show("Runner stops in about $Warn minutes (at $($deadline.ToString('HH:mm')) UTC).`nUpload or save your files now.", 'Runner timer', 'OK', 'Warning')
+            exit
+          }
+
+          $mutex = New-Object System.Threading.Mutex($false, 'Local\RunnerTimerWidget')
+          if (-not $mutex.WaitOne(0)) { exit }
+
+          [System.Windows.Forms.Application]::EnableVisualStyles()
+          $form = New-Object System.Windows.Forms.Form
+          $form.Text = 'Runner timer'
+          $form.TopMost = $true
+          $form.ShowInTaskbar = $false
+          $form.FormBorderStyle = 'FixedToolWindow'
+          $form.StartPosition = 'Manual'
+          $form.Size = New-Object System.Drawing.Size(300, 110)
+          $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+          $form.Location = New-Object System.Drawing.Point(($wa.Right - 320), ($wa.Bottom - 130))
+          $form.BackColor = [System.Drawing.Color]::FromArgb(24, 24, 28)
+          $label = New-Object System.Windows.Forms.Label
+          $label.Dock = 'Fill'
+          $label.TextAlign = 'MiddleCenter'
+          $label.Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
+          $form.Controls.Add($label)
+
+          $script:w15 = $false
+          $script:w5 = $false
+          $update = {
+            $left = $deadline - [DateTime]::UtcNow
+            if ($left.TotalSeconds -le 0) {
+              $label.Text = "Runner is stopping now`nSave and upload your files"
+              $label.ForeColor = [System.Drawing.Color]::Red
+              return
+            }
+            $label.Text = ('Runner stops in {0:00}:{1:00}:{2:00}' -f [int][math]::Floor($left.TotalHours), $left.Minutes, $left.Seconds) + "`nat " + $deadline.ToString('HH:mm') + ' UTC'
+            if ($left.TotalMinutes -le 10) { $label.ForeColor = [System.Drawing.Color]::Red }
+            elseif ($left.TotalMinutes -le 30) { $label.ForeColor = [System.Drawing.Color]::Orange }
+            else { $label.ForeColor = [System.Drawing.Color]::LightGreen }
+            if (-not $script:w15 -and $left.TotalMinutes -le 15 -and $left.TotalMinutes -gt 5) {
+              $script:w15 = $true
+              Start-Process powershell.exe -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Warn', '15')
+            }
+            if (-not $script:w5 -and $left.TotalMinutes -le 5) {
+              $script:w5 = $true
+              Start-Process powershell.exe -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Warn', '5')
+            }
+          }
+          $timer = New-Object System.Windows.Forms.Timer
+          $timer.Interval = 1000
+          $timer.Add_Tick($update)
+          & $update
+          $timer.Start()
+          [void]$form.ShowDialog()
+          '@
+          $script = $script.Replace('__DEADLINE__', $env:RDP_DEADLINE)
+          Set-Content -LiteralPath (Join-Path $dir 'timer.ps1') -Value $script -Encoding UTF8
+
+          # Start automatically for every user at sign-in (so it appears when AF connects over RDP)
+          $startup = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp'
+          New-Item -ItemType Directory -Path $startup -Force | Out-Null
+          $cmd = '@echo off' + "`r`n" + 'start "" powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "C:\ProgramData\RDPTimer\timer.ps1"' + "`r`n"
+          Set-Content -LiteralPath (Join-Path $startup 'RunnerTimer.cmd') -Value $cmd -Encoding ASCII
+
+          # Desktop shortcut to reopen the timer if it gets closed
+          try {
+            $sc = (New-Object -ComObject WScript.Shell).CreateShortcut('C:\Users\Public\Desktop\Runner Timer.lnk')
+            $sc.TargetPath = 'powershell.exe'
+            $sc.Arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "C:\ProgramData\RDPTimer\timer.ps1"'
+            $sc.WorkingDirectory = $dir
+            $sc.Save()
+          } catch { Write-Warning "Could not create timer shortcut: $($_.Exception.Message)" }
+          Write-Host "[SUCCESS] On-screen timer installed. Runner stops at $env:RDP_DEADLINE_HUMAN"
 
       - name: Maintain RDP and upload completed files to Gofile
         id: maintain
@@ -677,7 +1066,12 @@ jobs:
               -not $_.FullName.StartsWith($uploadedDir + '\', [System.StringComparison]::OrdinalIgnoreCase) -and
               ($skipExt -notcontains $_.Extension.ToLowerInvariant())
             })
-            Write-Host ("[{0}] RDP ACTIVE | Remaining {1:00}:{2:00}:{3:00} | Address {4} | Files waiting: {5}" -f $now, [int]$remaining.TotalHours, $remaining.Minutes, $remaining.Seconds, $env:TAILSCALE_IP, $files.Count)
+            Write-Host ("[{0}] RDP ACTIVE | Remaining {1:00}:{2:00}:{3:00} | Stops {6:HH:mm} UTC | Address {4} | Files waiting: {5}" -f $now, [math]::Floor($remaining.TotalHours), $remaining.Minutes, $remaining.Seconds, $env:TAILSCALE_IP, $files.Count, $deadline.ToUniversalTime())
+
+            # Keep the encoding/muxing tools at High priority so they win CPU time over background work
+            foreach ($tool in @(Get-Process -Name 'HandBrake', 'HandBrakeCLI', 'ffmpeg', 'mkvmerge', 'mkvtoolnix-gui', 'dcpomatic2', 'dcpomatic2_create', 'dcpomatic2_batch', 'dcpomatic2_server' -ErrorAction SilentlyContinue)) {
+              try { if ($tool.PriorityClass -ne 'High') { $tool.PriorityClass = 'High' } } catch { }
+            }
 
             if ($uploadEnabled) {
               foreach ($file in $files) {
@@ -737,6 +1131,9 @@ jobs:
         shell: pwsh
         env:
           COUNTDOWN_OUTCOME: ${{ steps.countdown.outcome }}
+          SPEED_OUTCOME: ${{ steps.speed_tuning.outcome }}
+          MEDIA_APPS_OUTCOME: ${{ steps.media_apps.outcome }}
+          TIMER_OUTCOME: ${{ steps.screen_timer.outcome }}
           CPU_CHECK_OUTCOME: ${{ steps.cpu_check.outcome }}
           STORAGE_SETUP_OUTCOME: ${{ steps.storage_setup.outcome }}
           RDP_CONFIG_OUTCOME: ${{ steps.rdp_config.outcome }}
@@ -751,7 +1148,8 @@ jobs:
         run: |
           Write-Host '================ FINAL PROCESS STATUS ================'
           $statuses = [ordered]@{
-            'Six-hour countdown' = $env:COUNTDOWN_OUTCOME
+            'Runner stop timer' = $env:COUNTDOWN_OUTCOME
+            'Speed tuning' = $env:SPEED_OUTCOME
             'Configure D drive workspace' = $env:STORAGE_SETUP_OUTCOME
             'Verify four-core runner allocation' = $env:CPU_CHECK_OUTCOME
             'RDP and firewall configuration' = $env:RDP_CONFIG_OUTCOME
@@ -759,9 +1157,11 @@ jobs:
             'Install Tailscale' = $env:TAILSCALE_INSTALL_OUTCOME
             'Connect to Tailscale' = $env:TAILSCALE_CONNECT_OUTCOME
             'Download/extract essentials ZIP' = $env:ESSENTIALS_OUTCOME
-            'Remove optional consumer apps/game launchers' = $env:CLEANUP_OUTCOME
+            'Remove Chrome/Firefox + prefetch installers' = $env:CLEANUP_OUTCOME
+            'Install HandBrake/MKVToolNix/DCP-o-matic/WinRAR' = $env:MEDIA_APPS_OUTCOME
             'Verify RDP listener' = $env:RDP_VERIFY_OUTCOME
             'Publish RDP details' = $env:RDP_DETAILS_OUTCOME
+            'On-screen runner timer' = $env:TIMER_OUTCOME
             'Maintain RDP/Gofile uploads' = $env:MAINTAIN_OUTCOME
           }
           foreach ($entry in $statuses.GetEnumerator()) {
