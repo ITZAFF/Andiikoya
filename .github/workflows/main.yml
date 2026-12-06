@@ -259,89 +259,9 @@ jobs:
             Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
             Write-Host "Extracted ZIP to $extractDir"
             Get-ChildItem -LiteralPath $extractDir -Recurse -File | Select-Object FullName, Length, Extension | Format-Table -AutoSize
-            Write-Host 'All EXE/MSI installers in this ZIP will be installed by the next step.'
+            Write-Host 'ZIP contents will be kept extracted; no applications will be installed.'
             Write-Host '[SUCCESS] ZIP downloaded, validated and extracted.'
           }
-
-      - name: Install every application from Essentials ZIP
-        id: media_apps
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $extractDir = Join-Path $env:TOOLS_DIR 'Extracted'
-          if (-not (Test-Path -LiteralPath $extractDir)) {
-            throw "Essentials ZIP was not extracted to $extractDir. Check ESSENTIALS_ZIP_URL."
-          }
-
-          $installers = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File |
-            Where-Object { $_.Extension -in @('.msi', '.exe') })
-          if ($installers.Count -eq 0) {
-            throw "No .MSI or .EXE installers were found inside $extractDir."
-          }
-
-          # Install prerequisites first, then applications. These switches are matched
-          # to the five installer files found in the uploaded Downloads.zip.
-          $orderedNames = @(
-            'windowsdesktop-runtime',
-            'winrar',
-            'mkvtoolnix',
-            'handbrake',
-            'dcp-o-matic'
-          )
-          $installers = @($installers | Sort-Object {
-            $name = $_.Name.ToLowerInvariant()
-            $rank = 99
-            for ($i = 0; $i -lt $orderedNames.Count; $i++) {
-              if ($name.Contains($orderedNames[$i])) { $rank = $i; break }
-            }
-            $rank
-          })
-
-          $results = [System.Collections.Generic.List[object]]::new()
-          foreach ($installer in $installers) {
-            Write-Host "[INSTALL] $($installer.Name)"
-            try {
-              if ($installer.Extension -ieq '.msi') {
-                $arguments = @('/i', "`"$($installer.FullName)`"", '/qn', '/norestart')
-                $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -Wait -PassThru
-              } else {
-                $name = $installer.Name.ToLowerInvariant()
-                if ($name -like '*windowsdesktop-runtime*') {
-                  $arguments = @('/install', '/quiet', '/norestart')
-                } elseif ($name -like '*winrar*') {
-                  $arguments = @('/S')
-                } else {
-                  # HandBrake, MKVToolNix and DCP-o-matic use Inno-style unattended options.
-                  $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
-                }
-                $proc = Start-Process -FilePath $installer.FullName -ArgumentList $arguments -Wait -PassThru
-              }
-
-              if ($proc.ExitCode -in @(0, 3010, 1641)) {
-                $results.Add([pscustomobject]@{ File = $installer.Name; Result = "SUCCESS (exit $($proc.ExitCode))" })
-                Write-Host "[SUCCESS] $($installer.Name)"
-              } else {
-                $results.Add([pscustomobject]@{ File = $installer.Name; Result = "FAILED (exit $($proc.ExitCode))" })
-                Write-Warning "[FAILED] $($installer.Name) returned exit code $($proc.ExitCode)"
-              }
-            } catch {
-              $results.Add([pscustomobject]@{ File = $installer.Name; Result = "FAILED: $($_.Exception.Message)" })
-              Write-Warning "[FAILED] $($installer.Name): $($_.Exception.Message)"
-            }
-          }
-
-          $results | Format-Table -AutoSize | Out-Host
-          $report = $results | ForEach-Object { "- **$($_.File):** $($_.Result)" }
-          @"
-          ## Essentials ZIP installer results
-          $($report -join "`n")
-          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-
-          $failed = @($results | Where-Object { $_.Result -like 'FAILED*' })
-          if ($failed.Count -gt 0) {
-            throw "$($failed.Count) installer(s) failed. See the installer results above."
-          }
-          Write-Host "[SUCCESS] All $($installers.Count) installers completed successfully."
 
       - name: Clean optional game launchers and temporary clutter
         id: cleanup
@@ -532,7 +452,6 @@ jobs:
           RDP_VERIFY_OUTCOME: ${{ steps.rdp_verify.outcome }}
           RDP_DETAILS_OUTCOME: ${{ steps.rdp_details.outcome }}
           MAINTAIN_OUTCOME: ${{ steps.maintain.outcome }}
-          MEDIA_APPS_OUTCOME: ${{ steps.media_apps.outcome }}
         run: |
           Write-Host '================ FINAL PROCESS STATUS ================'
           $statuses = [ordered]@{
@@ -544,7 +463,6 @@ jobs:
             'Install Tailscale' = $env:TAILSCALE_INSTALL_OUTCOME
             'Connect to Tailscale' = $env:TAILSCALE_CONNECT_OUTCOME
             'Download/extract essentials ZIP' = $env:ESSENTIALS_OUTCOME
-            'Install all Essentials ZIP applications' = $env:MEDIA_APPS_OUTCOME
             'Remove optional consumer apps/game launchers' = $env:CLEANUP_OUTCOME
             'Verify RDP listener' = $env:RDP_VERIFY_OUTCOME
             'Publish RDP details' = $env:RDP_DETAILS_OUTCOME
