@@ -277,6 +277,207 @@ jobs:
             Write-Host '[SUCCESS] ZIP downloaded, validated and extracted.'
           }
 
+      - name: Install HandBrake, MKVToolNix and DCP-o-matic
+        id: media_apps
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          Write-Host '[START] Install HandBrake, MKVToolNix and DCP-o-matic'
+
+          $tmp = Join-Path $env:TEMP 'media-installers'
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          $results = [ordered]@{}
+          $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          $choco = (Get-Command choco.exe -ErrorAction SilentlyContinue).Source
+          if (-not $choco -and (Test-Path 'C:\ProgramData\chocolatey\bin\choco.exe')) { $choco = 'C:\ProgramData\chocolatey\bin\choco.exe' }
+          if ($choco) { Write-Host "[INFO] Chocolatey found: $choco" } else { Write-Warning '[INFO] Chocolatey not found; direct downloads will be used.' }
+
+          function Find-Exe {
+            param([string]$Name, [string[]]$Dirs)
+            foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+              if (-not $root -or -not (Test-Path $root)) { continue }
+              foreach ($pattern in $Dirs) {
+                foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -Filter $pattern -ErrorAction SilentlyContinue)) {
+                  $hit = Get-ChildItem -LiteralPath $dir.FullName -Filter $Name -File -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
+                  if ($hit) { return $hit.FullName }
+                }
+              }
+            }
+            return $null
+          }
+
+          function Wait-ForExe {
+            param([string]$Name, [string[]]$Dirs, [int]$Seconds = 90)
+            $end = (Get-Date).AddSeconds($Seconds)
+            do {
+              $found = Find-Exe -Name $Name -Dirs $Dirs
+              if ($found) { return $found }
+              Start-Sleep -Seconds 5
+            } while ((Get-Date) -lt $end)
+            return $null
+          }
+
+          function Get-Download {
+            param([string]$Url, [string]$Out, [int]$MinMB = 1)
+            for ($i = 1; $i -le 3; $i++) {
+              Remove-Item $Out -Force -ErrorAction SilentlyContinue
+              & curl.exe -fL --retry 2 --connect-timeout 30 --max-time 900 -sS -A $ua -o $Out $Url 2>&1 | Out-Host
+              if ($LASTEXITCODE -eq 0 -and (Test-Path $Out) -and (Get-Item $Out).Length -ge ($MinMB * 1MB)) { return $true }
+              Write-Warning "[RETRY] Download attempt $i failed: $Url"
+              Start-Sleep -Seconds (5 * $i)
+            }
+            return $false
+          }
+
+          function Invoke-Choco {
+            param([string]$Package)
+            if (-not $choco) { return $false }
+            for ($i = 1; $i -le 3; $i++) {
+              & $choco install $Package -y --no-progress --limit-output 2>&1 | Out-Host
+              if ($LASTEXITCODE -in 0, 1641, 3010) { return $true }
+              Write-Warning "[RETRY] choco install $Package failed (exit $LASTEXITCODE), attempt $i."
+              Start-Sleep -Seconds 10
+            }
+            return $false
+          }
+
+          function Invoke-Silent {
+            param([string]$File, [string[]]$ArgList)
+            $proc = Start-Process -FilePath $File -ArgumentList $ArgList -Wait -PassThru
+            Write-Host "[INFO] $(Split-Path $File -Leaf) exit code $($proc.ExitCode)"
+            return ($proc.ExitCode -in 0, 1641, 3010)
+          }
+
+          function New-DesktopShortcut {
+            param([string]$Name, [string]$Target, [string]$Keyword)
+            try {
+              $desktop = 'C:\Users\Public\Desktop'
+              New-Item -ItemType Directory -Path $desktop -Force | Out-Null
+              if (Get-ChildItem -LiteralPath $desktop -Filter "*$Keyword*.lnk" -ErrorAction SilentlyContinue) { return }
+              $sc = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desktop "$Name.lnk"))
+              $sc.TargetPath = $Target
+              $sc.WorkingDirectory = Split-Path $Target
+              $sc.Save()
+            } catch { Write-Warning "Could not create shortcut for ${Name}: $($_.Exception.Message)" }
+          }
+
+          # ---------- .NET 10 Desktop Runtime (required by HandBrake 1.11+) ----------
+          try {
+            $dn = (Get-Command dotnet.exe -ErrorAction SilentlyContinue).Source
+            if (-not $dn) { $dn = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe' }
+            $hasRuntime = (Test-Path $dn) -and [bool]((& $dn --list-runtimes 2>$null) -match 'Microsoft\.WindowsDesktop\.App 10\.')
+            if ($hasRuntime) { Write-Host '[OK] .NET 10 Desktop Runtime already present.' }
+            else {
+              Write-Host '[INSTALL] .NET 10 Desktop Runtime'
+              $ok = (Invoke-Choco 'dotnet-10.0-desktopruntime') -or (Invoke-Choco 'dotnet-desktopruntime')
+              if (-not $ok) {
+                $dotnetExe = Join-Path $tmp 'windowsdesktop-runtime-10.exe'
+                if (Get-Download -Url 'https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe' -Out $dotnetExe -MinMB 20) {
+                  $ok = Invoke-Silent -File $dotnetExe -ArgList @('/install', '/quiet', '/norestart')
+                }
+              }
+              $dn = (Get-Command dotnet.exe -ErrorAction SilentlyContinue).Source
+              if (-not $dn) { $dn = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe' }
+              $hasRuntime = (Test-Path $dn) -and [bool]((& $dn --list-runtimes 2>$null) -match 'Microsoft\.WindowsDesktop\.App 10\.')
+              if ($hasRuntime) { Write-Host '[OK] .NET 10 Desktop Runtime installed.' } else { Write-Warning '[WARNING] .NET 10 Desktop Runtime could not be verified; HandBrake may prompt to install it.' }
+              $results['.NET 10 Desktop Runtime'] = if ($hasRuntime) { 'Installed' } else { 'Not verified' }
+            }
+          } catch { Write-Warning ".NET runtime step error: $($_.Exception.Message)"; $results['.NET 10 Desktop Runtime'] = 'Error' }
+
+          # ---------- HandBrake ----------
+          try {
+            $hb = Find-Exe -Name 'HandBrake.exe' -Dirs @('HandBrake*')
+            if (-not $hb) {
+              Write-Host '[INSTALL] HandBrake (Chocolatey)'
+              [void](Invoke-Choco 'handbrake')
+              $hb = Wait-ForExe -Name 'HandBrake.exe' -Dirs @('HandBrake*') -Seconds 30
+            }
+            if (-not $hb) {
+              Write-Host '[INSTALL] HandBrake (GitHub release fallback)'
+              $headers = @('-H', 'Accept: application/vnd.github+json')
+              if ($env:GH_TOKEN) { $headers += @('-H', "Authorization: Bearer $env:GH_TOKEN") }
+              $json = ((& curl.exe -fsSL -A $ua @headers 'https://api.github.com/repos/HandBrake/HandBrake/releases/latest') -join "`n") | ConvertFrom-Json
+              $exeAsset = $json.assets | Where-Object { $_.name -match 'x86_64-Win_GUI\.exe$' } | Select-Object -First 1
+              $zipAsset = $json.assets | Where-Object { $_.name -match 'x86_64-Win_GUI\.zip$' } | Select-Object -First 1
+              if ($exeAsset) {
+                $f = Join-Path $tmp $exeAsset.name
+                if (Get-Download -Url $exeAsset.browser_download_url -Out $f -MinMB 10) { [void](Invoke-Silent -File $f -ArgList @('/S')) }
+              }
+              $hb = Wait-ForExe -Name 'HandBrake.exe' -Dirs @('HandBrake*') -Seconds 60
+              if (-not $hb -and $zipAsset) {
+                $f = Join-Path $tmp $zipAsset.name
+                if (Get-Download -Url $zipAsset.browser_download_url -Out $f -MinMB 10) {
+                  $dest = Join-Path $env:ProgramFiles 'HandBrake'
+                  New-Item -ItemType Directory -Path $dest -Force | Out-Null
+                  Expand-Archive -LiteralPath $f -DestinationPath $dest -Force
+                  $hb = Find-Exe -Name 'HandBrake.exe' -Dirs @('HandBrake*')
+                }
+              }
+            }
+            if ($hb) { Write-Host "[SUCCESS] HandBrake ready: $hb"; New-DesktopShortcut -Name 'HandBrake' -Target $hb -Keyword 'HandBrake'; $results['HandBrake'] = "Installed ($hb)" }
+            else { Write-Warning '[FAILED] HandBrake could not be installed.'; $results['HandBrake'] = 'FAILED' }
+          } catch { Write-Warning "HandBrake step error: $($_.Exception.Message)"; $results['HandBrake'] = 'Error' }
+
+          # ---------- MKVToolNix ----------
+          try {
+            $mkv = Find-Exe -Name 'mkvtoolnix-gui.exe' -Dirs @('MKVToolNix*')
+            if (-not $mkv) {
+              Write-Host '[INSTALL] MKVToolNix (Chocolatey)'
+              [void](Invoke-Choco 'mkvtoolnix')
+              $mkv = Wait-ForExe -Name 'mkvtoolnix-gui.exe' -Dirs @('MKVToolNix*') -Seconds 30
+            }
+            if (-not $mkv) {
+              Write-Host '[INSTALL] MKVToolNix (official download fallback)'
+              $list = ((& curl.exe -fsSL -A $ua 'https://mkvtoolnix.download/windows/releases/') -join "`n")
+              $versions = [regex]::Matches($list, 'href="(\d+\.\d+(?:\.\d+)?)/"') | ForEach-Object { [version]$_.Groups[1].Value } | Sort-Object -Descending
+              if ($versions) {
+                $v = $versions[0].ToString()
+                $f = Join-Path $tmp "mkvtoolnix-$v-setup.exe"
+                if (Get-Download -Url "https://mkvtoolnix.download/windows/releases/$v/mkvtoolnix-64-bit-$v-setup.exe" -Out $f -MinMB 10) { [void](Invoke-Silent -File $f -ArgList @('/S')) }
+              }
+              $mkv = Wait-ForExe -Name 'mkvtoolnix-gui.exe' -Dirs @('MKVToolNix*') -Seconds 60
+            }
+            if ($mkv) { Write-Host "[SUCCESS] MKVToolNix ready: $mkv"; New-DesktopShortcut -Name 'MKVToolNix GUI' -Target $mkv -Keyword 'MKVToolNix'; $results['MKVToolNix'] = "Installed ($mkv)" }
+            else { Write-Warning '[FAILED] MKVToolNix could not be installed.'; $results['MKVToolNix'] = 'FAILED' }
+          } catch { Write-Warning "MKVToolNix step error: $($_.Exception.Message)"; $results['MKVToolNix'] = 'Error' }
+
+          # ---------- DCP-o-matic ----------
+          try {
+            $dcp = Find-Exe -Name 'dcpomatic2.exe' -Dirs @('DCP-o-matic*')
+            if (-not $dcp) {
+              Write-Host '[INSTALL] DCP-o-matic (official installer)'
+              $ver = '2.18.52'
+              try {
+                $page = ((& curl.exe -fsSL --max-time 30 -A $ua 'https://dcpomatic.com/download') -join "`n")
+                if ($page -match 'id=windows-64&(?:amp;)?version=(\d+\.\d+\.\d+)') { $ver = $Matches[1] }
+              } catch { Write-Warning 'Could not read latest DCP-o-matic version; using fallback version.' }
+              Write-Host "[INFO] DCP-o-matic version: $ver"
+              $f = Join-Path $tmp "dcpomatic-$ver-64bit.exe"
+              if (Get-Download -Url "https://dcpomatic.com/dl?id=windows-64&version=$ver" -Out $f -MinMB 30) {
+                [void](Invoke-Silent -File $f -ArgList @('/S'))
+              }
+              $dcp = Wait-ForExe -Name 'dcpomatic2.exe' -Dirs @('DCP-o-matic*') -Seconds 120
+            }
+            if ($dcp) { Write-Host "[SUCCESS] DCP-o-matic ready: $dcp"; New-DesktopShortcut -Name 'DCP-o-matic' -Target $dcp -Keyword 'DCP-o-matic'; $results['DCP-o-matic'] = "Installed ($dcp)" }
+            else { Write-Warning '[FAILED] DCP-o-matic could not be installed.'; $results['DCP-o-matic'] = 'FAILED' }
+          } catch { Write-Warning "DCP-o-matic step error: $($_.Exception.Message)"; $results['DCP-o-matic'] = 'Error' }
+
+          # ---------- Summary (never fails the job) ----------
+          Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          "## Preinstalled apps" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          foreach ($name in $results.Keys) {
+            $icon = if ($results[$name] -like 'Installed*') { ':white_check_mark:' } else { ':x:' }
+            "- $icon **${name}:** $($results[$name])" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Write-Host "[RESULT] $name -> $($results[$name])"
+          }
+          Write-Host '[DONE] App installation pass finished.'
+          exit 0
+
       - name: Clean optional game launchers and temporary clutter
         id: cleanup
         shell: pwsh
@@ -366,87 +567,168 @@ jobs:
           $ErrorActionPreference = 'Continue'
           Write-Host '[START] Maintain RDP and monitor Gofile uploads'
           Write-Host "RDP IP: $env:TAILSCALE_IP | Username: AF | Password: [MASKED BY GITHUB]"
-          Add-Type -AssemblyName System.Net.Http
 
-          $watchDir = $env:UPLOAD_DIR
-          $uploadedDir = $env:UPLOADED_DIR
-          $stability = @{}
-          $client = $null
+          $watchRoot     = $env:ENCODE_DIR      # D:\RDPWorkspace\Encode (includes the ToUpload folder)
+          $uploadDir     = $env:UPLOAD_DIR      # D:\RDPWorkspace\Encode\ToUpload
+          $uploadedDir   = $env:UPLOADED_DIR    # D:\RDPWorkspace\Encode\Uploaded (finished files are moved here)
+          $token         = if ($env:GOFILE_TOKEN) { $env:GOFILE_TOKEN.Trim() } else { '' }
+          $folderId      = if ($env:GOFILE_FOLDER_ID) { $env:GOFILE_FOLDER_ID.Trim() } else { '' }
+          $uploadEnabled = -not [string]::IsNullOrWhiteSpace($token)
+          $stableSeconds = 60
+          $skipExt       = @('.part', '.tmp', '.crdownload', '.partial', '.lnk')
+          $userAgent     = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          $endpoints     = @(
+            'https://upload.gofile.io/uploadfile',
+            'https://upload-na-phx.gofile.io/uploadfile',
+            'https://upload-eu-par.gofile.io/uploadfile'
+          )
+          New-Item -ItemType Directory -Path $watchRoot, $uploadDir, $uploadedDir -Force | Out-Null
 
-          if (-not [string]::IsNullOrWhiteSpace($env:GOFILE_TOKEN)) {
-            $client = [System.Net.Http.HttpClient]::new()
-            $client.Timeout = [TimeSpan]::FromHours(2)
-            $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $env:GOFILE_TOKEN)
-            Write-Host "Gofile upload watcher enabled. Put completed files in $watchDir."
-          } else {
-            Write-Warning 'GOFILE_TOKEN secret is missing; Gofile auto-upload is disabled.'
+          function Add-Summary { param([string]$Text) $Text | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+
+          # Desktop shortcut so the upload folder is easy to find after RDP login
+          try {
+            $shell = New-Object -ComObject WScript.Shell
+            $lnk = $shell.CreateShortcut('C:\Users\Public\Desktop\Gofile Upload Folder.lnk')
+            $lnk.TargetPath = $uploadDir
+            $lnk.Save()
+          } catch { Write-Warning "Could not create desktop shortcut: $($_.Exception.Message)" }
+
+          function Invoke-GofileApi {
+            param([string]$Url)
+            $out = & curl.exe -sS --max-time 60 -A $userAgent -H "Authorization: Bearer $token" $Url 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE : $($out -join ' ')" }
+            return (($out -join "`n") | ConvertFrom-Json)
           }
 
+          # Uploads one file. Tries each Gofile upload endpoint until one accepts it.
+          function Send-ToGofile {
+            param([string]$Path)
+            $errors = @()
+            foreach ($endpoint in $endpoints) {
+              $respFile = Join-Path $env:TEMP ('gofile-resp-{0}.json' -f [guid]::NewGuid().ToString('N'))
+              $curlArgs = @('-sS', '--connect-timeout', '30', '--max-time', '7200', '-A', $userAgent,
+                            '-H', "Authorization: Bearer $token",
+                            '-F', "file=@$Path",
+                            '-o', $respFile, '-w', '%{http_code}')
+              if ($folderId) { $curlArgs += @('-F', "folderId=$folderId") }
+              $curlArgs += $endpoint
+              $httpCode = (& curl.exe @curlArgs 2>&1 | Out-String).Trim()
+              $curlExit = $LASTEXITCODE
+              $body = if (Test-Path $respFile) { Get-Content $respFile -Raw } else { '' }
+              Remove-Item $respFile -Force -ErrorAction SilentlyContinue
+              if ($body -and $body.Length -gt 300) { $short = $body.Substring(0, 300) } else { $short = $body }
+              if ($curlExit -ne 0) { $errors += "[$endpoint] curl exit $curlExit : $httpCode"; continue }
+              try { $result = $body | ConvertFrom-Json } catch { $errors += "[$endpoint] HTTP $httpCode, unreadable reply: $short"; continue }
+              if ($result.status -eq 'ok') { return $result.data.downloadPage }
+              $errors += "[$endpoint] HTTP $httpCode, Gofile said: $short"
+            }
+            throw ($errors -join ' || ')
+          }
+
+          # ---------- Startup checks ----------
+          Add-Summary "## Gofile auto-upload status"
+          if (-not $uploadEnabled) {
+            Write-Warning '[DISABLED] GOFILE_TOKEN is empty or not exposed to this job. Check the secret name (GOFILE_TOKEN) and that it is a repository secret (or attach its Environment to the job). Auto-upload is OFF.'
+            Add-Summary '- :x: **Disabled:** `GOFILE_TOKEN` secret is empty / not visible to this job.'
+          } else {
+            Write-Output "::add-mask::$token"
+
+            if ($folderId) {
+              if ($folderId -match 'gofile\.io/d/([A-Za-z0-9]+)') { $folderId = $Matches[1] }
+              # The upload API wants the folder UUID, not the short code from the share link.
+              if ($folderId -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
+                try {
+                  $c = Invoke-GofileApi "https://api.gofile.io/contents/$folderId"
+                  if ($c.status -eq 'ok' -and $c.data.id) { $folderId = $c.data.id; Write-Host "[OK] Resolved folder code to folder id $folderId." }
+                  else { Write-Warning "[WARNING] Could not resolve GOFILE_FOLDER_ID: $($c | ConvertTo-Json -Compress -Depth 3)" }
+                } catch { Write-Warning "[WARNING] Folder lookup failed: $($_.Exception.Message)" }
+              }
+              Write-Host "[INFO] Target Gofile folder: $folderId"
+            } else {
+              Write-Host '[INFO] GOFILE_FOLDER_ID not set; Gofile decides the destination folder.'
+            }
+
+            # End-to-end test: upload a tiny text file so any problem shows up immediately.
+            $testFile = Join-Path $env:TEMP 'rdp-upload-test.txt'
+            "RDP uploader test $(Get-Date -Format o) run $env:GITHUB_RUN_ID" | Set-Content -LiteralPath $testFile -Encoding ascii
+            try {
+              $testPage = Send-ToGofile -Path $testFile
+              Write-Host "[OK] Gofile test upload succeeded: $testPage"
+              Add-Summary "- :white_check_mark: **Test upload OK:** $testPage"
+            } catch {
+              $uploadError = $_.Exception.Message
+              Write-Warning "[FAILED] Gofile test upload failed: $uploadError"
+              Add-Summary "- :x: **Test upload FAILED:** ``$uploadError``"
+              Add-Summary '- The watcher keeps retrying real files; see the step log.'
+            } finally { Remove-Item $testFile -Force -ErrorAction SilentlyContinue }
+
+            Add-Summary "- **Watching:** ``$watchRoot`` (all subfolders except ``Uploaded``). Drop finished files in ``$uploadDir``."
+            Write-Host "[INFO] Watching $watchRoot for finished files (skipping the Uploaded folder)."
+          }
+
+          # ---------- Main loop ----------
+          $state = @{}
           $deadline = [DateTimeOffset]::Parse($env:RDP_DEADLINE).LocalDateTime
-          try {
-            while ((Get-Date) -lt $deadline) {
-              $now = Get-Date
-              $remaining = $deadline - $now
-              Write-Host ("[{0}] RDP ACTIVE | Remaining {1:00}:{2:00}:{3:00} | Address {4}" -f $now, [int]$remaining.TotalHours, $remaining.Minutes, $remaining.Seconds, $env:TAILSCALE_IP)
+          while ((Get-Date) -lt $deadline) {
+            $now = Get-Date
+            $remaining = $deadline - $now
+            $files = @(Get-ChildItem -LiteralPath $watchRoot -File -Recurse -ErrorAction SilentlyContinue | Where-Object {
+              -not $_.FullName.StartsWith($uploadedDir + '\', [System.StringComparison]::OrdinalIgnoreCase) -and
+              ($skipExt -notcontains $_.Extension.ToLowerInvariant())
+            })
+            Write-Host ("[{0}] RDP ACTIVE | Remaining {1:00}:{2:00}:{3:00} | Address {4} | Files waiting: {5}" -f $now, [int]$remaining.TotalHours, $remaining.Minutes, $remaining.Seconds, $env:TAILSCALE_IP, $files.Count)
 
-              if ($client) {
-                Get-ChildItem -LiteralPath $watchDir -File -ErrorAction SilentlyContinue | ForEach-Object {
-                  $file = $_
-                  $key = $file.FullName.ToLowerInvariant()
-                  if (-not $stability.ContainsKey($key)) {
-                    $stability[$key] = @{ Length = $file.Length; Changed = $now; Uploading = $false }
-                    return
-                  }
-                  $state = $stability[$key]
-                  if ($state.Uploading) { return }
-                  if ($state.Length -ne $file.Length) {
-                    $state.Length = $file.Length
-                    $state.Changed = $now
-                    return
-                  }
-                  if (($now - $state.Changed).TotalSeconds -lt 180) { return }
+            if ($uploadEnabled) {
+              foreach ($file in $files) {
+                $key = $file.FullName.ToLowerInvariant()
+                if (-not $state.ContainsKey($key)) {
+                  $state[$key] = @{ Length = $file.Length; Changed = $now; NextTry = $now; Fails = 0 }
+                  Write-Host "[WATCH] New file detected: $($file.Name) ($([math]::Round($file.Length/1MB,1)) MB). Uploading once it is stable for $stableSeconds s."
+                  continue
+                }
+                $s = $state[$key]
+                if ($s.Length -ne $file.Length) { $s.Length = $file.Length; $s.Changed = $now; continue }
+                if (($now - $s.Changed).TotalSeconds -lt $stableSeconds) { continue }
+                if ($now -lt $s.NextTry) { continue }
 
-                  $stream = $null
-                  $multipart = $null
-                  try {
-                    # Exclusive open confirms the encoder has released the file.
-                    $stream = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
-                    $state.Uploading = $true
-                    $multipart = [System.Net.Http.MultipartFormDataContent]::new()
-                    $filePart = [System.Net.Http.StreamContent]::new($stream)
-                    $filePart.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new('application/octet-stream')
-                    $multipart.Add($filePart, 'file', $file.Name)
-                    if (-not [string]::IsNullOrWhiteSpace($env:GOFILE_FOLDER_ID)) {
-                      $folderPart = [System.Net.Http.StringContent]::new($env:GOFILE_FOLDER_ID)
-                      $multipart.Add($folderPart, 'folderId')
-                    }
-                    $response = $client.PostAsync('https://upload.gofile.io/uploadfile', $multipart).GetAwaiter().GetResult()
-                    $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-                    if (-not $response.IsSuccessStatusCode) { throw "Gofile HTTP $([int]$response.StatusCode): $body" }
-                    $result = $body | ConvertFrom-Json
-                    if ($result.status -ne 'ok') { throw "Gofile upload failed: $body" }
-                    $downloadPage = $result.data.downloadPage
-                    Write-Host "Gofile upload complete: $($file.Name) | $downloadPage"
-                    $stream.Dispose(); $stream = $null
-                    $multipart.Dispose(); $multipart = $null
-                    $destination = Join-Path $uploadedDir $file.Name
-                    if (Test-Path $destination) { $destination = Join-Path $uploadedDir ("{0}_{1}{2}" -f $file.BaseName, [guid]::NewGuid().ToString('N').Substring(0,8), $file.Extension) }
-                    Move-Item -LiteralPath $file.FullName -Destination $destination -Force
-                    $stability.Remove($key)
-                  } catch {
-                    Write-Warning "Upload not completed for $($file.Name): $($_.Exception.Message). Will retry after another 3 minutes."
-                    $state.Uploading = $false
-                    $state.Changed = Get-Date
-                  } finally {
-                    if ($stream) { $stream.Dispose() }
-                    if ($multipart) { $multipart.Dispose() }
+                # Make sure the encoder has released the file
+                try {
+                  $probe = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+                  $probe.Dispose()
+                } catch {
+                  Write-Host "[WAIT] $($file.Name) is still in use by another program."
+                  $s.Changed = $now
+                  continue
+                }
+
+                try {
+                  $send = $file.FullName
+                  if ($file.Name -match '[;,"]') {
+                    $cleanName = $file.Name -replace '[;,"]', '_'
+                    Rename-Item -LiteralPath $file.FullName -NewName $cleanName -Force
+                    $send = Join-Path $file.DirectoryName $cleanName
                   }
+                  $leaf = Split-Path $send -Leaf
+                  Write-Host "[UPLOAD] Starting: $leaf"
+                  $page = Send-ToGofile -Path $send
+                  Write-Host "[SUCCESS] Gofile upload complete: $leaf | $page"
+                  Add-Summary "- :white_check_mark: **$leaf:** $page"
+                  $destination = Join-Path $uploadedDir $leaf
+                  if (Test-Path $destination) {
+                    $destination = Join-Path $uploadedDir ('{0}_{1}{2}' -f [IO.Path]::GetFileNameWithoutExtension($leaf), [guid]::NewGuid().ToString('N').Substring(0,8), [IO.Path]::GetExtension($leaf))
+                  }
+                  Move-Item -LiteralPath $send -Destination $destination -Force
+                  $state.Remove($key)
+                } catch {
+                  $s.Fails++
+                  $wait = [Math]::Min(300, 30 * $s.Fails)
+                  $s.NextTry = (Get-Date).AddSeconds($wait)
+                  Write-Warning "[FAILED] Upload of $($file.Name) (attempt $($s.Fails)): $($_.Exception.Message). Retrying in $wait s."
                 }
               }
-              Start-Sleep -Seconds 30
             }
-          } finally {
-            if ($client) { $client.Dispose() }
+            Start-Sleep -Seconds 30
           }
           Write-Host '[SUCCESS] Six-hour timer reached; workflow is ending.'
 
