@@ -150,6 +150,20 @@ jobs:
           }
           New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -PasswordNeverExpires -Description 'Temporary Tailscale RDP account' | Out-Null
           Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $username
+          # Give AF full administrative access
+          Add-LocalGroupMember -Group 'Administrators' -Member $username -ErrorAction SilentlyContinue
+          if (-not (Get-LocalGroupMember -Group 'Administrators' | Where-Object { $_.Name -like "*\$username" })) { throw 'Failed to add AF to Administrators.' }
+          Write-Host 'AF added to Administrators group.'
+
+          # Turn off the UAC prompt (no more "Do you want to allow this app..." / password screen)
+          $sys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          Set-ItemProperty -Path $sys -Name 'ConsentPromptBehaviorAdmin' -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $sys -Name 'ConsentPromptBehaviorUser' -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $sys -Name 'PromptOnSecureDesktop' -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $sys -Name 'EnableLUA' -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $sys -Name 'LocalAccountTokenFilterPolicy' -Value 1 -Type DWord -Force
+          Set-ItemProperty -Path $sys -Name 'FilterAdministratorToken' -Value 0 -Type DWord -Force
+          Write-Host 'UAC prompts disabled.'
           if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) { throw 'RDP user creation failed.' }
           "RDP_USERNAME=$username" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host 'RDP account AF created successfully.'
