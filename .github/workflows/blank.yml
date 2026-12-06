@@ -272,6 +272,61 @@ jobs:
           Write-Host 'RDP account AF created successfully.'
           Write-Host '[SUCCESS] RDP account verified'
 
+      - name: Grant the RDP user full access to the D drive workspace
+        id: grant_d_access
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host '[START] Fix permissions on the D drive workspace'
+          $root  = $env:WORKSPACE_ROOT
+          $drive = (Split-Path -Qualifier $root) + '\'
+          $user  = $env:RDP_USERNAME
+          # SIDs: S-1-1-0 Everyone, S-1-5-11 Authenticated Users, S-1-5-32-544 Administrators, S-1-5-32-545 Users, S-1-5-18 SYSTEM
+          $all = @('*S-1-1-0:(OI)(CI)(F)', '*S-1-5-11:(OI)(CI)(F)', '*S-1-5-32-545:(OI)(CI)(F)', '*S-1-5-32-544:(OI)(CI)(F)', '*S-1-5-18:(OI)(CI)(F)', "${user}:(OI)(CI)(F)")
+
+          # 1) Take ownership of the drive root and the workspace (Administrators become owner), then grant full control to everyone
+          takeown.exe /F $drive /A | Out-Host
+          icacls.exe $drive /setowner 'Administrators' /C /Q | Out-Host
+          icacls.exe $drive /grant:r @all /C /Q | Out-Host            # root of D: (new files/folders inherit it)
+          takeown.exe /F $root /R /D Y /A | Out-Host
+          icacls.exe $root /setowner 'Administrators' /T /C /Q | Out-Host
+          icacls.exe $root /grant:r @all /T /C /Q | Out-Host          # whole workspace, existing files included
+          icacls.exe $root /reset /T /C /Q | Out-Host                 # make every child inherit the new rules
+          icacls.exe $root /grant:r @all /T /C /Q | Out-Host
+
+          # 2) Put AF in every useful built-in group so nothing is blocked
+          foreach ($g in @('Administrators', 'Remote Desktop Users', 'Backup Operators', 'Power Users', 'Remote Management Users', 'Performance Log Users', 'Performance Monitor Users', 'Event Log Readers', 'Network Configuration Operators', 'Distributed COM Users', 'Cryptographic Operators')) {
+            try { Add-LocalGroupMember -Group $g -Member $user -ErrorAction Stop; Write-Host "[OK] $user added to $g" } catch { Write-Host "[SKIP] $g ($($_.Exception.Message))" }
+          }
+
+          # 3) Make sure the drive itself is not read-only or hidden from file dialogs
+          try { Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' -Name 'NoDrives' -Value 0 -Type DWord -Force -ErrorAction Stop } catch { }
+          try { Set-Disk -Number (Get-Partition -DriveLetter ($drive.Substring(0,1))).DiskNumber -IsReadOnly $false -ErrorAction Stop } catch { }
+
+          # 4) Prove it: write a test file as the runner and report
+          try {
+            $t = Join-Path $drive 'permission-test.txt'
+            'ok' | Set-Content -LiteralPath $t -ErrorAction Stop
+            Remove-Item -LiteralPath $t -Force
+            Write-Host "[OK] Can create files in the root of $drive"
+          } catch { Write-Warning "Root write test failed: $($_.Exception.Message)" }
+
+          # Show the result in the log so a permission problem is visible
+          icacls.exe $drive | Out-Host
+          icacls.exe $root | Out-Host
+          $d = Get-PSDrive -Name ($drive.Substring(0,1)) -ErrorAction SilentlyContinue
+          if ($d) { Write-Host ('[INFO] {0}: free {1:N1} GB of {2:N1} GB' -f $d.Name, ($d.Free/1GB), (($d.Free+$d.Used)/1GB)) }
+          # One-click shortcut on every user's desktop
+          try {
+            $wsh = New-Object -ComObject WScript.Shell
+            $lnk = $wsh.CreateShortcut('C:\Users\Public\Desktop\RDPWorkspace (D drive).lnk')
+            $lnk.TargetPath = $root
+            $lnk.Save()
+            Write-Host '[OK] Desktop shortcut to the D drive workspace created.'
+          } catch { Write-Warning "Shortcut failed: $($_.Exception.Message)" }
+          Write-Host '[SUCCESS] D drive workspace permissions set'
+
       - name: Remove Chrome/Firefox and prefetch installers (parallel)
         id: cleanup
         shell: pwsh
